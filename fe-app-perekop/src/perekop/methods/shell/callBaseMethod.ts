@@ -13,6 +13,13 @@ export async function callBaseMethod<T>(
     timeout,
   });
 
+  if (response.code !== undefined && response.code !== 0) {
+    return {
+      success: false,
+      error: response.stderr || response.stdout || 'command failed',
+    };
+  }
+
   if (response.stdout) {
     try {
       return {
@@ -27,8 +34,15 @@ export async function callBaseMethod<T>(
     }
   }
 
+  if (response.code === 0) {
+    return {
+      success: true,
+      data: '' as T,
+    };
+  }
+
   return {
     success: false,
-    error: '',
+    error: response.stderr || 'command failed',
   };
 }

@@ -2,10 +2,11 @@ name: Build packages
 on:
   push:
     tags:
-      - "*"
+      # GitHub tag filters are globs, not regex: this matches X.Y.Z tags
+      - "[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   preparation:
@@ -68,10 +69,9 @@ jobs:
 
       - name: Filter files
         shell: bash
+        env:
+          VERSION: ${{ needs.preparation.outputs.version }}
         run: |
-          # Use version from preparation job (already without 'v' prefix)
-          VERSION="${{ needs.preparation.outputs.version }}"
-
           mkdir -p ./filtered-bin/${{ matrix.package_type }}
           cp ./bin/${{ matrix.package_type }}/luci-i18n-perekop-ru-*.${{ matrix.package_type }} "./filtered-bin/${{ matrix.package_type }}/luci-i18n-perekop-ru-${VERSION}.${{ matrix.package_type }}"
           cp ./bin/${{ matrix.package_type }}/perekop-*.${{ matrix.package_type }} ./filtered-bin/${{ matrix.package_type }}/
@@ -92,6 +92,8 @@ jobs:
     name: Create Release
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5.0.0
       - name: Create release dir
@@ -108,6 +110,12 @@ jobs:
         with:
           name: release-files-${{ github.ref_name }}-apk
           path: ./filtered-bin/release
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd ./filtered-bin/release
+          sha256sum *.ipk *.apk > SHA256SUMS.txt
 
       - name: Release
         uses: softprops/action-gh-release@v2.4.0

@@ -12,13 +12,13 @@ Perekop is based on the Podkop open-source project by itdog.info (https://github
 Требуется OpenWrt 24.10 или новее и не менее 25 МБ свободного места. Установить или обновить Perekop можно командой:
 
 ```sh
-sh <(wget -O - https://raw.githubusercontent.com/tangenx/perekop/main/install.sh)
+sh -c "$(wget -O - https://raw.githubusercontent.com/tangenx/perekop/main/install.sh)"
 ```
 
 Для Hysteria2 нужен Xray версии не ниже 26.1.13. В OpenWrt 24.10 в пакетах доступна версия 25.1.30; установите свежий бинарник из релизов XTLS:
 
 ```sh
-sh <(wget -O - https://raw.githubusercontent.com/tangenx/perekop/main/install.sh)
+sh -c "$(wget -O - https://raw.githubusercontent.com/tangenx/perekop/main/install.sh)"
 ```
 
 Затем ответьте `y` на вопрос об установке бинарника Xray либо запустите скрипт с `--xray-latest`.

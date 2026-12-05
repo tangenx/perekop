@@ -100,67 +100,6 @@ function createSettingsContent(section, xrayFeatures = []) {
 
   o = section.option(
     form.Flag,
-    "enable_output_network_interface",
-    _("Enable Output Network Interface"),
-    _("You can select Output Network Interface, by default autodetect"),
-  );
-  o.default = "0";
-  o.rmempty = false;
-
-  o = section.option(
-    widgets.DeviceSelect,
-    "output_network_interface",
-    _("Output Network Interface"),
-    _("Select the network interface to which the traffic will originate"),
-  );
-  o.noaliases = true;
-  o.multiple = false;
-  o.depends("enable_output_network_interface", "1");
-  o.filter = function (section_id, value) {
-    // Blocked interface names that should never be selectable
-    const blockedInterfaces = ["br-lan"];
-
-    // Reject immediately if the value matches any blocked interface
-    if (blockedInterfaces.includes(value)) {
-      return false;
-    }
-
-    // Reject lan*
-    if (value.startsWith("lan")) {
-      return false;
-    }
-
-    // Reject tun*, wg*, vpn*, awg*, oc*
-    if (
-      value.startsWith("tun") ||
-      value.startsWith("wg") ||
-      value.startsWith("vpn") ||
-      value.startsWith("awg") ||
-      value.startsWith("oc")
-    ) {
-      return false;
-    }
-
-    // Try to find the device object with the given name
-    const device = this.devices.find((dev) => dev.getName() === value);
-
-    // If no device is found, allow the value
-    if (!device) {
-      return true;
-    }
-
-    // Get the device type (e.g., "wifi", "ethernet", etc.)
-    const type = device.getType();
-
-    // Reject wireless-related devices
-    const isWireless =
-      type === "wifi" || type === "wireless" || type.includes("wlan");
-
-    return !isWireless;
-  };
-
-  o = section.option(
-    form.Flag,
     "enable_badwan_interface_monitoring",
     _("Interface Monitoring"),
     _("Interface monitoring for Bad WAN"),
@@ -198,14 +137,9 @@ function createSettingsContent(section, xrayFeatures = []) {
     _("Delay in milliseconds before reloading perekop after interface UP"),
   );
   o.depends("enable_badwan_interface_monitoring", "1");
+  o.datatype = "uinteger";
   o.default = "2000";
   o.rmempty = false;
-  o.validate = function (section_id, value) {
-    if (!value) {
-      return _("Delay value cannot be empty");
-    }
-    return true;
-  };
 
   o = section.option(
     form.Flag,
@@ -337,6 +271,7 @@ function createSettingsContent(section, xrayFeatures = []) {
       "Soft Go heap limit (GOMEMLIMIT). Keep low on 256 MB routers: above ~10 MiB the heap can grow to ~120 MB and the kernel OOM-kills Xray. Leave empty to disable.",
     ),
   );
+  o.datatype = "uinteger";
   o.placeholder = "10";
   o.rmempty = true;
 
@@ -357,6 +292,7 @@ function createSettingsContent(section, xrayFeatures = []) {
     _("Watchdog interval (minutes)"),
     _("How often the watchdog checks Xray memory (5-120)."),
   );
+  o.datatype = "range(5,120)";
   o.default = "30";
   o.depends("xray_watchdog", "1");
   o.rmempty = false;
@@ -369,6 +305,7 @@ function createSettingsContent(section, xrayFeatures = []) {
       "Restart Xray when heap/RSS reaches this size. Empty = 50% of RAM, clamped to 40-80 MB.",
     ),
   );
+  o.datatype = "uinteger";
   o.placeholder = "50";
   o.depends("xray_watchdog", "1");
   o.rmempty = true;

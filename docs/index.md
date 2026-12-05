@@ -17,6 +17,7 @@ sh -c "$(wget -O - https://raw.githubusercontent.com/tangenx/perekop/main/instal
 
 - [Установка, обновление и удаление](installation.md)
 - [Диагностика и устранение неисправностей](troubleshooting.md)
+- [Чеклист runtime-проверки после аудита](audit-verification.md)
 - [Ограничения](limitations.md)
 
 ## Источник

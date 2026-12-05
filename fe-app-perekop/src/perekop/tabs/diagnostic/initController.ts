@@ -6,6 +6,7 @@ import { runFakeIPCheck } from './checks/runFakeIPCheck';
 import { runSectionsCheck } from './checks/runSectionsCheck';
 import { loadingDiagnosticsChecksStore } from './diagnostic.store';
 import { logger, store, StoreType } from '../../services';
+import { Perekop } from '../../types';
 import {
   renderAvailableActions,
   renderCheckSection,
@@ -57,14 +58,19 @@ function renderDiagnosticRunActionWidget() {
 }
 async function runAction(
   key: 'restart' | 'start' | 'stop' | 'enable' | 'disable',
-  action: () => Promise<unknown>,
+  action: () => Promise<Perekop.MethodResponse<unknown>>,
 ) {
   const actions = store.get().diagnosticsActions;
   store.set({ diagnosticsActions: { ...actions, [key]: { loading: true } } });
   try {
-    await action();
+    const result = await action();
+    if (!result.success) {
+      logger.error('[DIAGNOSTIC]', key, result.error);
+      showToast(result.error || _('Failed to execute!'), 'error');
+    }
   } catch (error) {
     logger.error('[DIAGNOSTIC]', key, error);
+    showToast(_('Failed to execute!'), 'error');
   } finally {
     await fetchServicesInfo();
     store.set({

@@ -48,12 +48,22 @@ xray_cf_add_dns_servers() {
         # "+local": the DOH request bypasses the routing component and is sent
         # directly via the Freedom outbound, matching the sing-box detour-less
         # configuration
-        main_server=$(jq -n --arg address "$dns_server" \
-            '{"address": ("https+local://" + $address)}')
+        local doh_address="$dns_server"
+        case "$doh_address" in
+        https+local://*) doh_address="${doh_address#https+local://}" ;;
+        https://*) doh_address="${doh_address#https://}" ;;
+        esac
+        case "$doh_address" in
+        */*) ;;
+        *) doh_address="$doh_address/dns-query" ;;
+        esac
+        main_server=$(jq -n --arg address "https+local://$doh_address" \
+            '{"address": $address}')
         ;;
     *)
-        log "Unsupported DNS server type: $dns_type. Aborted." "fatal"
-        exit 1
+        log "Unsupported DNS server type: $dns_type" "error"
+        echo "$config"
+        return 1
         ;;
     esac
 
@@ -131,17 +141,20 @@ xray_cf_add_socks_inbound_and_route_rule() {
 #   section: string, the section the outbound tag is derived from
 #   url: string, the link
 # Outputs:
-#   Writes updated JSON configuration to stdout
+#   Writes updated JSON configuration to stdout; returns 1 and keeps config
+#   unchanged when the link cannot be parsed or is unsupported.
 #######################################
 xray_cf_add_proxy_outbound() {
     local config="$1"
     local section="$2"
     local url="$3"
 
-    url=$(url_decode "$url")
+    # Strip the raw fragment before decoding: an encoded '#' must not truncate
+    # the link after decoded text introduces one
     url=$(url_strip_fragment "$url")
+    url=$(url_decode "$url")
 
-    local scheme tag host port
+    local scheme tag host port outbound
     scheme="$(url_get_scheme "$url")"
     tag=$(get_outbound_tag_by_section "$section")
     host=$(url_get_host "$url")
@@ -156,16 +169,26 @@ xray_cf_add_proxy_outbound() {
             username="${userinfo%%:*}"
             password="${userinfo#*:}"
         fi
-        config=$(xray_cm_add_outbound "$config" \
-            "$(xray_cm_build_socks_outbound "$tag" "$host" "$port" "$username" "$password")")
+        if ! outbound=$(xray_cm_build_socks_outbound "$tag" "$host" "$port" "$username" "$password") ||
+            [ -z "$outbound" ]; then
+            log "Invalid SOCKS server in section '$section'; skipping this link" "error"
+            echo "$config"
+            return 1
+        fi
+        config=$(xray_cm_add_outbound "$config" "$outbound")
         ;;
     vless)
         local uuid flow
         uuid=$(url_get_userinfo "$url")
         flow=$(url_get_query_param "$url" "flow")
 
-        config=$(xray_cm_add_outbound "$config" \
-            "$(xray_cm_build_vless_outbound "$tag" "$host" "$port" "$uuid" "$flow")")
+        if ! outbound=$(xray_cm_build_vless_outbound "$tag" "$host" "$port" "$uuid" "$flow") ||
+            [ -z "$outbound" ]; then
+            log "Invalid VLESS server in section '$section'; skipping this link" "error"
+            echo "$config"
+            return 1
+        fi
+        config=$(xray_cm_add_outbound "$config" "$outbound")
         config=$(_add_outbound_security "$config" "$tag" "$url" "$scheme")
         config=$(_add_outbound_transport "$config" "$tag" "$url")
         ;;
@@ -175,30 +198,42 @@ xray_cf_add_proxy_outbound() {
         if ! is_shadowsocks_userinfo_format "$userinfo"; then
             userinfo=$(base64_decode "$userinfo")
             if [ $? -ne 0 ]; then
-                log "Cannot decode shadowsocks userinfo or it does not match the expected format. Aborted." "fatal"
-                exit 1
+                log "Cannot decode shadowsocks userinfo for section '$section'; skipping this link" "error"
+                echo "$config"
+                return 1
             fi
         fi
 
         method="${userinfo%%:*}"
         password="${userinfo#*:}"
 
-        config=$(xray_cm_add_outbound "$config" \
-            "$(xray_cm_build_shadowsocks_outbound "$tag" "$host" "$port" "$method" "$password")")
+        if ! outbound=$(xray_cm_build_shadowsocks_outbound "$tag" "$host" "$port" "$method" "$password") ||
+            [ -z "$outbound" ]; then
+            log "Invalid Shadowsocks server in section '$section'; skipping this link" "error"
+            echo "$config"
+            return 1
+        fi
+        config=$(xray_cm_add_outbound "$config" "$outbound")
         ;;
     trojan)
         local password
         password=$(url_get_userinfo "$url")
 
-        config=$(xray_cm_add_outbound "$config" \
-            "$(xray_cm_build_trojan_outbound "$tag" "$host" "$port" "$password")")
+        if ! outbound=$(xray_cm_build_trojan_outbound "$tag" "$host" "$port" "$password") ||
+            [ -z "$outbound" ]; then
+            log "Invalid Trojan server in section '$section'; skipping this link" "error"
+            echo "$config"
+            return 1
+        fi
+        config=$(xray_cm_add_outbound "$config" "$outbound")
         config=$(_add_outbound_security "$config" "$tag" "$url" "$scheme")
         config=$(_add_outbound_transport "$config" "$tag" "$url")
         ;;
     hysteria2 | hy2)
         if ! xray_has_feature "proxy.hysteria2"; then
-            log "The installed Xray does not support Hysteria2 (26.1.13 or newer is required). Run install.sh --xray-latest or remove the hysteria2 link of the $section section. Aborted." "fatal"
-            exit 1
+            log "Installed Xray does not support Hysteria2 (26.1.13+ required); skipping hysteria2 link in section '$section'" "warn"
+            echo "$config"
+            return 1
         fi
 
         local password obfs obfs_password
@@ -206,13 +241,19 @@ xray_cf_add_proxy_outbound() {
         obfs=$(url_get_query_param "$url" "obfs")
         obfs_password=$(url_get_query_param "$url" "obfs-password")
 
-        config=$(xray_cm_add_outbound "$config" \
-            "$(xray_cm_build_hysteria2_outbound "$tag" "$host" "$port" "$password" "$obfs" "$obfs_password")")
+        if ! outbound=$(xray_cm_build_hysteria2_outbound "$tag" "$host" "$port" "$password" "$obfs" "$obfs_password") ||
+            [ -z "$outbound" ]; then
+            log "Invalid Hysteria2 server in section '$section'; skipping this link" "error"
+            echo "$config"
+            return 1
+        fi
+        config=$(xray_cm_add_outbound "$config" "$outbound")
         config=$(_add_outbound_security "$config" "$tag" "$url" "$scheme")
         ;;
     *)
-        log "Unsupported proxy $scheme type. Aborted." "fatal"
-        exit 1
+        log "Unsupported proxy type '$scheme' in section '$section'; skipping this link" "error"
+        echo "$config"
+        return 1
         ;;
     esac
 
@@ -384,7 +425,8 @@ _add_outbound_transport() {
 #   section: string, the section the outbound tag is derived from
 #   json_outbound: string (JSON), the raw outbound configuration
 # Outputs:
-#   Writes updated JSON configuration to stdout
+#   Writes updated JSON configuration to stdout; returns 1 and keeps config
+#   unchanged when the JSON is invalid.
 #######################################
 xray_cf_add_json_outbound() {
     local config="$1"
@@ -396,7 +438,16 @@ xray_cf_add_json_outbound() {
 
     # The tag must match the perekop tag layout, the rest is passed as-is
     local outbound
-    outbound=$(printf '%s\n' "$json_outbound" | jq --arg tag "$tag" '.tag = $tag')
+    outbound=$(printf '%s\n' "$json_outbound" | jq --arg tag "$tag" '.tag = $tag' 2>/dev/null) || {
+        log "Invalid outbound_json for section '$section'; skipping it" "error"
+        echo "$config"
+        return 1
+    }
+    [ -n "$outbound" ] && [ "$outbound" != "null" ] || {
+        log "Invalid outbound_json for section '$section'; skipping it" "error"
+        echo "$config"
+        return 1
+    }
 
     config=$(xray_cm_add_outbound "$config" "$outbound")
 

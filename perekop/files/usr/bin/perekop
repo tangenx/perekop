@@ -139,24 +139,38 @@ start_main() {
     create_nft_rules
     xray_configure_service
 
+    # Restore persisted subscription caches before config generation. This keeps
+    # working sections available after /tmp is wiped when a fresh download fails.
+    config_foreach restore_subscription_cache_if_missing "section"
+
     # Lists must exist before the config is built: /tmp is wiped on reboot,
     # so on the first start after a boot the lists are downloaded synchronously.
     # A subscription added mid-session also needs a sync download before the
     # config is built, otherwise xray_init_config aborts and xray never starts.
+    local ran_list_update=0
     if ! lists_initialized || ! subscription_links_present; then
         log "Lists are missing, downloading them before the first start" "debug"
-        list_update
+        # The config is regenerated and the core is started below: the
+        # synchronous update must not restart xray on its own
+        PEREKOP_SKIP_XRAY_RELOAD=1 list_update
+        ran_list_update=1
     fi
+    config_foreach restore_subscription_cache_if_missing "section"
 
     # xray
-    xray_init_config
-    config_foreach add_cron_job "section"
+    if ! xray_init_config; then
+        log "Xray config initialization failed and no usable config is available; service start aborted" "fatal"
+        return 1
+    fi
+    add_cron_job
     /etc/init.d/xray start
     xray_apply_balancer_overrides
 
     log "Nice"
-    list_update &
-    echo $! > /var/run/perekop_list_update.pid
+    if [ "$ran_list_update" -eq 0 ]; then
+        list_update &
+        echo $! > /var/run/perekop_list_update.pid
+    fi
 }
 
 stop_main() {
@@ -195,7 +209,7 @@ stop_main() {
 }
 
 start() {
-    start_main
+    start_main || return 1
 
     config_get_bool dont_touch_dhcp "settings" "dont_touch_dhcp" 0
     if [ "$dont_touch_dhcp" -eq 0 ]; then
@@ -307,6 +321,12 @@ nft_init_interfaces_set() {
     config_get source_network_interfaces "settings" "source_network_interfaces" "br-lan"
 
     for interface in $source_network_interfaces; do
+        case "$interface" in
+            ''|*[!A-Za-z0-9_.:@-]*)
+                log "Skipping invalid source interface name '$interface'" "warn"
+                continue
+                ;;
+        esac
         nft add element inet "$NFT_TABLE_NAME" "$NFT_INTERFACE_SET_NAME" "{ $interface }"
     done
 }
@@ -533,11 +553,28 @@ dnsmasq_restore() {
 }
 
 add_cron_job() {
-    local community_lists remote_domain_lists remote_subnet_lists subscription_url update_interval cron_job
-    config_get community_lists "$section" "community_lists"
-    config_get remote_domain_lists "$section" "remote_domain_lists"
-    config_get remote_subnet_lists "$section" "remote_subnet_lists"
-    config_get subscription_url "$section" "subscription_url"
+    local update_interval cron_job lists_present=0
+
+    # Called once, not per section: a single section without lists must not
+    # remove the cron job registered for another section
+    _add_cron_job_check_section() {
+        local check_section="$1"
+        local community_lists remote_domain_lists remote_subnet_lists subscription_url
+
+        config_get community_lists "$check_section" "community_lists"
+        config_get remote_domain_lists "$check_section" "remote_domain_lists"
+        config_get remote_subnet_lists "$check_section" "remote_subnet_lists"
+        config_get subscription_url "$check_section" "subscription_url"
+
+        if [ -n "$community_lists" ] ||
+            [ -n "$remote_domain_lists" ] ||
+            [ -n "$remote_subnet_lists" ] ||
+            [ -n "$subscription_url" ]; then
+            lists_present=1
+        fi
+    }
+    config_foreach _add_cron_job_check_section "section"
+
     config_get update_interval "settings" "update_interval"
 
     # The watchdog cron is registered on every start, independently of
@@ -550,14 +587,21 @@ add_cron_job() {
             watchdog_job="*/15 * * * * /usr/bin/perekop xray_watchdog"
             ;;
         *)
-            # Clamp to 5..120 min; 0 disables below
+            # Clamp to 5..120 min. The minute field of a cron schedule only
+            # supports 0..59, so longer intervals move to the hour field
             if [ "$watchdog_interval" -lt 5 ]; then
                 watchdog_interval=5
             fi
             if [ "$watchdog_interval" -gt 120 ]; then
                 watchdog_interval=120
             fi
-            watchdog_job="*/$watchdog_interval * * * * /usr/bin/perekop xray_watchdog"
+            if [ "$watchdog_interval" -lt 60 ]; then
+                watchdog_job="*/$watchdog_interval * * * * /usr/bin/perekop xray_watchdog"
+            elif [ "$watchdog_interval" -lt 120 ]; then
+                watchdog_job="0 * * * * /usr/bin/perekop xray_watchdog"
+            else
+                watchdog_job="0 */2 * * * /usr/bin/perekop xray_watchdog"
+            fi
             ;;
     esac
 
@@ -575,7 +619,7 @@ add_cron_job() {
         cron_job="13 9 * * * /usr/bin/perekop list_update"
         ;;
     "3d")
-        cron_job="13 9 */3 * * * /usr/bin/perekop list_update"
+        cron_job="13 9 */3 * * /usr/bin/perekop list_update"
         ;;
     *)
         log "Invalid update_interval value: $update_interval"
@@ -584,24 +628,23 @@ add_cron_job() {
     esac
 
     # Rebuild both entries atomically via remove (which strips both).
+    local cron_tmp
+    cron_tmp=$(mktemp) || return 1
     {
         crontab -l 2>/dev/null | grep -v "/usr/bin/perekop list_update" | grep -v "/usr/bin/perekop xray_watchdog"
-    } > /tmp/perekop.crontab
+    } > "$cron_tmp"
 
-    if [ -n "$cron_job" ] && { [ -n "$community_lists" ] ||
-        [ -n "$remote_domain_lists" ] ||
-        [ -n "$remote_subnet_lists" ] ||
-        [ -n "$subscription_url" ]; }; then
-        echo "$cron_job" >> /tmp/perekop.crontab
+    if [ -n "$cron_job" ] && [ "$lists_present" -eq 1 ]; then
+        echo "$cron_job" >> "$cron_tmp"
     fi
 
     if [ "$watchdog_enabled" -eq 1 ]; then
-        echo "$watchdog_job" >> /tmp/perekop.crontab
+        echo "$watchdog_job" >> "$cron_tmp"
     fi
 
-    crontab /tmp/perekop.crontab 2>/dev/null
-    rm -f /tmp/perekop.crontab
-    [ -n "$cron_job" ] && log "The cron job has been created: $cron_job" "debug"
+    crontab "$cron_tmp" 2>/dev/null
+    rm -f "$cron_tmp"
+    [ -n "$cron_job" ] && [ "$lists_present" -eq 1 ] && log "The cron job has been created: $cron_job" "debug"
     [ "$watchdog_enabled" -eq 1 ] && log "The watchdog cron job has been created: $watchdog_job" "debug"
 }
 
@@ -626,19 +669,20 @@ list_update() {
     local curl_attempts=10
     local curl_max_timeout=10
     local delay=3
-    local i
+    local i dns_ok=0 github_ok=0
 
     # DNS Check
     for i in $(seq 1 $nslookup_attempts); do
         if nslookup -timeout=$nslookup_timeout openwrt.org > /dev/null 2>&1; then
             echolog "✅ DNS check passed"
+            dns_ok=1
             break
         fi
         echolog "DNS is unavailable [$i/$nslookup_attempts]"
         sleep $delay
     done
 
-    if [ "$i" -eq "$nslookup_attempts" ]; then
+    if [ "$dns_ok" -ne 1 ]; then
         echolog "❌ DNS check failed after $nslookup_attempts attempts"
         return 1
     fi
@@ -648,11 +692,13 @@ list_update() {
         if [ -n "$(get_service_proxy_address)" ]; then
             if curl -s --socks5-hostname "127.0.0.1:$XRAY_SERVICE_SOCKS_INBOUND_PORT" -m $curl_timeout https://github.com > /dev/null; then
                 echolog "✅ GitHub connection check passed (via proxy)"
+                github_ok=1
                 break
             fi
         else
             if curl -s -m $curl_timeout https://github.com > /dev/null; then
                 echolog "✅ GitHub connection check passed"
+                github_ok=1
                 break
             fi
         fi
@@ -664,7 +710,7 @@ list_update() {
         sleep $delay
     done
 
-    if [ "$i" -eq "$curl_attempts" ]; then
+    if [ "$github_ok" -ne 1 ]; then
         echolog "❌ GitHub connection check failed after $curl_attempts attempts"
         return 1
     fi
@@ -689,7 +735,7 @@ lists_initialized() {
 
 subscription_links_present() {
     local section="" subscription_url proxy_config_type
-    for section in $(uci -q show perekop 2>/dev/null | grep "=section" | cut -d. -f2); do
+    for section in $(uci -q show perekop 2>/dev/null | grep "=section" | cut -d. -f2 | cut -d= -f1); do
         config_get proxy_config_type "$section" "proxy_config_type"
         [ "$proxy_config_type" != "subscription" ] && continue
         config_get subscription_url "$section" "subscription_url"
@@ -709,8 +755,9 @@ lists_state_hash() {
         cd "$TMP_XRAY_FOLDER" 2> /dev/null || return 1
         # The state file itself must not be part of the hash, or the hash
         # never stabilizes and the core restarts on every list update
-        find . -type f ! -name .initialized ! -name "$(basename "$GEOFILES_STATE")" -print0 |
-            sort -z | xargs -0 md5sum 2> /dev/null | md5sum | cut -d' ' -f1
+        find . -type f ! -name .initialized ! -name "$(basename "$GEOFILES_STATE")" |
+            LC_ALL=C sort | while IFS= read -r f; do md5sum "$f" 2> /dev/null; done |
+            md5sum | cut -d' ' -f1
     )
 }
 
@@ -725,15 +772,21 @@ xray_reload_if_lists_changed() {
 
     if [ ! -f "$GEOFILES_STATE" ] || [ "$(cat "$GEOFILES_STATE")" != "$new_hash" ]; then
         mark_lists_initialized
+        if [ "${PEREKOP_SKIP_XRAY_RELOAD:-0}" = "1" ]; then
+            # The caller regenerates the config and starts the core itself
+            echolog "♻️ Lists changed, the caller will start the core with the new config"
+            return 0
+        fi
         if pgrep -f "xray run" > /dev/null 2>&1; then
             echolog "♻️ Lists changed, regenerating the xray config and restarting the core"
-            xray_init_config
+            PEREKOP_SKIP_XRAY_RESTART=1 xray_init_config
             /etc/init.d/xray restart
         else
             echolog "♻️ Lists changed, xray is not running: regenerating the xray config and starting the core"
-            xray_init_config
+            PEREKOP_SKIP_XRAY_RESTART=1 xray_init_config
             /etc/init.d/xray start
         fi
+        xray_apply_balancer_overrides
     else
         mark_lists_initialized
         echolog "Lists did not change, the core is not restarted"
@@ -795,7 +848,7 @@ download_normalized_list() {
     download_to_file "$url" "$tmpfile" "$proxy_address"
 
     if [ $? -ne 0 ] || [ ! -s "$tmpfile" ]; then
-        log "Download $url list failed" "error"
+        log "Download $(redact_url "$url") list failed" "error"
         rm -f "$tmpfile"
         return 1
     fi
@@ -814,8 +867,13 @@ download_normalized_list() {
             (.domain_regexp[]? | "regexp:\(.)"),
             (.ip_cidr[]? | "\(.)")
         ' "$tmpfile" > "$output_filepath" 2>/dev/null || {
-            log "Failed to extract rules from the JSON list $url" "error"
+            log "Failed to extract rules from the JSON list $(redact_url "$url")" "error"
             rm -f "$tmpfile"
+            return 1
+        }
+        [ -s "$output_filepath" ] || {
+            log "The JSON list $(redact_url "$url") contains no usable rules" "error"
+            rm -f "$tmpfile" "$output_filepath"
             return 1
         }
         ;;
@@ -826,6 +884,11 @@ download_normalized_list() {
         ;;
     *)
         grep -v '^[[:space:]]*$' "$tmpfile" | grep -v '^//' > "$output_filepath"
+        [ -s "$output_filepath" ] || {
+            log "The list $(redact_url "$url") contains no usable entries" "error"
+            rm -f "$tmpfile" "$output_filepath"
+            return 1
+        }
         ;;
     esac
 
@@ -891,6 +954,7 @@ import_community_service_subnet_list_handler() {
 
     if [ $? -ne 0 ] || [ ! -s "$tmpfile" ]; then
         log "Download $service list failed" "error"
+        rm -f "$tmpfile"
         return 1
     fi
 
@@ -922,7 +986,7 @@ import_domains_from_remote_domain_list_handler() {
     local url="$1"
     local section="$2"
 
-    log "Importing domains from URL: $url" "debug"
+    log "Importing domains from URL: $(redact_url "$url")" "debug"
 
     local basename
     basename=$(url_get_basename "$url")
@@ -944,7 +1008,7 @@ import_subnets_from_remote_subnet_list_handler() {
     local url="$1"
     local section="$2"
 
-    log "Importing subnets from URL: $url" "debug"
+    log "Importing subnets from URL: $(redact_url "$url")" "debug"
 
     local basename tmpfile
     basename=$(url_get_basename "$url")
@@ -957,6 +1021,58 @@ import_subnets_from_remote_subnet_list_handler() {
 
     nft_add_set_elements_from_file_chunked "$tmpfile" "$NFT_TABLE_NAME" "$NFT_COMMON_SET_NAME"
     mv "$tmpfile" "$TMP_LISTS_FOLDER/remote-$section-$basename.lst"
+}
+
+subscription_cache_file() {
+    local section="$1"
+    echo "$PEREKOP_CACHE_DIR/subscription-$section.lst"
+}
+
+mark_section_degraded() {
+    local section="$1"
+    local reason="$2"
+
+    mkdir -p "$TMP_XRAY_FOLDER/degraded.d"
+    printf '%s\n' "$reason" > "$TMP_XRAY_FOLDER/degraded.d/$section"
+    log "Section '$section' is degraded: $reason" "error"
+}
+
+is_section_degraded() {
+    local section="$1"
+    [ -f "$TMP_XRAY_FOLDER/degraded.d/$section" ]
+}
+
+clear_degraded_sections() {
+    rm -rf "$TMP_XRAY_FOLDER/degraded.d"
+}
+
+restore_subscription_cache_if_missing() {
+    local section="$1"
+    local proxy_config_type sub_file cache_file
+
+    config_get proxy_config_type "$section" "proxy_config_type"
+    [ "$proxy_config_type" = "subscription" ] || return 0
+
+    sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
+    cache_file="$(subscription_cache_file "$section")"
+    [ -s "$sub_file" ] && return 0
+    [ -s "$cache_file" ] || return 0
+
+    mkdir -p "$TMP_LISTS_FOLDER"
+    cp "$cache_file" "$sub_file"
+    log "Restored subscription cache for '$section'" "warn"
+}
+
+save_subscription_cache() {
+    local section="$1"
+    local sub_file cache_file
+
+    sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
+    cache_file="$(subscription_cache_file "$section")"
+    [ -s "$sub_file" ] || return 0
+
+    mkdir -p "$PEREKOP_CACHE_DIR"
+    cp "$sub_file" "$cache_file"
 }
 
 import_subscription_links() {
@@ -1007,20 +1123,51 @@ import_subscription_links() {
         return 1
     fi
 
-    # Decode base64 if the content is not plain text
+    # Decode base64 only when the payload looks like base64: base64 -d
+    # succeeds on garbage and would destroy plain-text subscriptions
     local decoded
     decoded=$(mktemp)
-    if base64 -d "$tmpfile" > "$decoded" 2>/dev/null && grep -qE '^(vless|ss|trojan|socks|hysteria2|hy2)://' "$decoded" 2>/dev/null; then
+    if ! tr -d 'A-Za-z0-9+/=\r\n' < "$tmpfile" | grep -q . &&
+        base64 -d "$tmpfile" > "$decoded" 2>/dev/null &&
+        grep -qE '^(vless|ss|trojan|socks|hysteria2|hy2)://' "$decoded" 2>/dev/null; then
         mv "$decoded" "$tmpfile"
     else
         rm -f "$decoded"
     fi
 
-    # Extract proxy links (one per line, skip empty/comments)
-    grep -E '^(vless|ss|trojan|socks|hysteria2|hy2)://' "$tmpfile" > "$TMP_LISTS_FOLDER/subscription-$section.lst" 2>/dev/null || true
+    # Extract proxy links (one per line, skip empty/comments). Do not replace
+    # an existing usable file with an empty result: a transient bad response or
+    # format change should not make config generation fatal.
+    local sub_file sub_tmp
+    sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
+    sub_tmp=$(mktemp)
+    grep -E '^(vless|ss|trojan|socks|hysteria2|hy2)://' "$tmpfile" > "$sub_tmp" 2>/dev/null || true
 
-    rm -f "$tmpfile"
-    log "Subscription links imported for '$section'" "info"
+    if [ -s "$sub_tmp" ]; then
+        mv "$sub_tmp" "$sub_file"
+        rm -f "$tmpfile"
+        save_subscription_cache "$section"
+        log "Subscription links imported for '$section'" "info"
+        return 0
+    fi
+
+    rm -f "$sub_tmp" "$tmpfile"
+    if [ -s "$sub_file" ]; then
+        save_subscription_cache "$section"
+        log "Subscription for '$section' returned no supported links; keeping the previous list" "warn"
+        return 0
+    fi
+
+    # Last resort: a previously working cached subscription can keep the
+    # section functional across /tmp loss and temporary fetch failures.
+    restore_subscription_cache_if_missing "$section"
+    if [ -s "$sub_file" ]; then
+        log "Subscription for '$section' is unavailable; using the cached list" "warn"
+        return 0
+    fi
+
+    log "Subscription for '$section' returned no supported links and no cache is available" "error"
+    return 1
 }
 
 import_local_lists() {
@@ -1064,7 +1211,9 @@ import_local_list_handler() {
 get_service_proxy_address() {
     local download_lists_via_proxy
     config_get_bool download_lists_via_proxy "settings" "download_lists_via_proxy" 0
-    if [ "$download_lists_via_proxy" -eq 1 ]; then
+    # The service SOCKS inbound exists only while xray runs: on the first
+    # boot list_update runs before the core is started
+    if [ "$download_lists_via_proxy" -eq 1 ] && pgrep -f "xray run" > /dev/null 2>&1; then
         echo "$XRAY_SERVICE_SOCKS_INBOUND_ADDRESS:$XRAY_SERVICE_SOCKS_INBOUND_PORT"
     else
         echo ""
@@ -1091,6 +1240,9 @@ _determine_first_outbound_section() {
     # A VPN outbound cannot resolve the check domain: only proxy sections
     # are suitable for the check traffic
     if [ "$connection_type" = "proxy" ]; then
+        if command -v is_section_degraded >/dev/null 2>&1 && is_section_degraded "$section"; then
+            return 0
+        fi
         [ -z "$first_section" ] && first_section="$1"
     fi
 }
@@ -1159,7 +1311,7 @@ get_service_listen_address() {
     network_get_ipaddr service_listen_address "$interface"
 
     if [ -z "$service_listen_address" ]; then
-        log "Failed to determine the listening IP address. Please open an issue to report this problem: https://github.com/itdoginfo/perekop/issues" "error"
+        log "Failed to determine the listening IP address. Please open an issue to report this problem: https://github.com/tangenx/perekop/issues" "error"
         return 1
     fi
 
@@ -1168,7 +1320,16 @@ get_service_listen_address() {
 nft_list_all_traffic_from_ip() {
     local ip="$1"
 
-    if ! nft list chain inet "$NFT_TABLE_NAME" mangle | grep -q "ip saddr $ip"; then
+    if ! is_ipv4 "$ip" && ! is_ipv4_cidr "$ip"; then
+        log "Ignoring invalid fully_routed_ips entry '$ip'" "warn"
+        return 1
+    fi
+
+    # Escape the dots and require a token boundary, otherwise 192.168.1.1
+    # would match an existing rule for 192.168.1.10
+    local ip_re
+    ip_re=$(printf '%s' "$ip" | sed 's/\./\\./g')
+    if ! nft list chain inet "$NFT_TABLE_NAME" mangle | grep -Eq "ip saddr ${ip_re}([[:space:]]|$)"; then
         nft insert rule inet "$NFT_TABLE_NAME" mangle iifname "@$NFT_INTERFACE_SET_NAME" ip saddr "$ip" \
             meta l4proto tcp meta mark set "$NFT_FAKEIP_MARK" counter
         nft insert rule inet "$NFT_TABLE_NAME" mangle iifname "@$NFT_INTERFACE_SET_NAME" ip saddr "$ip" \
@@ -1259,14 +1420,14 @@ xray_patch_init_memlimit() {
         grep -q "GOGC" /etc/init.d/xray 2>/dev/null && return 0
 
         awk '
-            /config_get memlimit "config" "memlimit"/ && !gogc_done {
-                gogc_done = 1
+            /config_get memlimit "config" "memlimit"/ && !cfg_done {
+                cfg_done = 1
                 print
                 print "\tconfig_get gogc \"config\" \"gogc\""
                 next
             }
-            /GOMEMLIMIT=.*MiB/ && !gogc_done {
-                gogc_done = 1
+            /GOMEMLIMIT=.*MiB/ && !env_done {
+                env_done = 1
                 sub(/"$/,"")
                 print $0 " GOGC=\"$gogc\""
                 next
@@ -1307,14 +1468,15 @@ xray_restore_init_memlimit() {
     awk '
         /config_get memlimit "config" "memlimit"/ {
             skip = 1
-            gsub(/GOMEMLIMIT="[^"]*" ?/, "")
-            gsub(/GOGC="[^"]*" ?/, "")
-            print
             next
         }
         /config_get gogc "config" "gogc"/ { next }
-        skip && /^	}$/ { skip = 0; next }
-        /GOMEMLIMIT=/ || /GOGC=/ {
+        skip && /^\tfi$/ {
+            skip = 0
+            print "\tprocd_set_param env XRAY_LOCATION_ASSET=\"$datadir\""
+            next
+        }
+        !skip && (/GOMEMLIMIT=/ || /GOGC=/) {
             gsub(/GOMEMLIMIT="[^"]*" ?/, "")
             gsub(/GOGC="[^"]*" ?/, "")
             print
@@ -1322,6 +1484,7 @@ xray_restore_init_memlimit() {
         }
         !skip { print }
     ' /etc/init.d/xray > /etc/init.d/xray.tmp &&
+        grep -q procd_close_instance /etc/init.d/xray.tmp &&
         mv /etc/init.d/xray.tmp /etc/init.d/xray &&
         chmod +x /etc/init.d/xray
 }
@@ -1332,6 +1495,7 @@ xray_init_config() {
     config_get_bool enable_stats "settings" "enable_stats" "1"
     config=$(xray_cm_init_config "$enable_stats")
 
+    clear_degraded_sections
     mkdir -p "$TMP_LISTS_FOLDER/matchers"
     rm -f "$TMP_LISTS_FOLDER/matchers"/*
 
@@ -1340,13 +1504,16 @@ xray_init_config() {
     xray_configure_log
     xray_configure_inbounds
     xray_configure_outbounds
+    # Latency/service inbounds target section outbounds/balancers, so they must
+    # run after outbounds and skip degraded sections.
+    xray_configure_latency_socks
     # The core's own sockets carry the mark that mangle_output skips, so a
     # dial towards a fake IP or a routed subnet never loops back into tproxy
     config=$(xray_cm_set_outbounds_mark "$config" "$((NFT_OUTBOUND_MARK))")
     xray_configure_dns
     xray_configure_route
     xray_configure_experimental
-    xray_save_config
+    xray_save_config || return 1
 }
 
 xray_configure_log() {
@@ -1398,11 +1565,9 @@ xray_configure_inbounds() {
             "listen": $listen,
             "port": $port,
             "protocol": "dokodemo-door",
-            "settings": {"address": $address, "port": $dns_port, "network": "tcp,udp"},
+            "settings": {"address": $address, "port": $dns_port, "network": "tcp,udp", "userLevel": 1},
             "tag": $tag
         }')")
-
-    xray_configure_latency_socks
 }
 
 _print_proxy_section() {
@@ -1431,6 +1596,9 @@ xray_configure_latency_socks() {
     local port=$((XRAY_LATENCY_SOCKS_BASE_PORT - 1)) section proxy_config_type balancer_tag
     for section in $(config_foreach _print_proxy_section "section"); do
         port=$((port + 1))
+        if is_section_degraded "$section"; then
+            continue
+        fi
         config_get proxy_config_type "$section" "proxy_config_type"
         case "$proxy_config_type" in
         selector | urltest | subscription)
@@ -1516,12 +1684,18 @@ xray_configure_service_socks_inbound() {
     if [ "$download_lists_via_proxy" -eq 1 ]; then
         local download_lists_via_proxy_section
         config_get download_lists_via_proxy_section "settings" "download_lists_via_proxy_section"
-        config=$(xray_cf_add_socks_inbound_and_route_rule "$config" \
-            "$XRAY_SERVICE_SOCKS_INBOUND_TAG" \
-            "$XRAY_SERVICE_SOCKS_INBOUND_ADDRESS" \
-            "$XRAY_SERVICE_SOCKS_INBOUND_PORT" \
-            "$(get_outbound_tag_by_section "$download_lists_via_proxy_section")" \
-            "$(get_route_target_key_by_section "$download_lists_via_proxy_section")")
+        if [ -z "$download_lists_via_proxy_section" ]; then
+            log "download_lists_via_proxy is enabled but no section is selected" "warn"
+        elif is_section_degraded "$download_lists_via_proxy_section"; then
+            log "download_lists_via_proxy section '$download_lists_via_proxy_section' is degraded; service SOCKS proxy is not created" "warn"
+        else
+            config=$(xray_cf_add_socks_inbound_and_route_rule "$config" \
+                "$XRAY_SERVICE_SOCKS_INBOUND_TAG" \
+                "$XRAY_SERVICE_SOCKS_INBOUND_ADDRESS" \
+                "$XRAY_SERVICE_SOCKS_INBOUND_PORT" \
+                "$(get_outbound_tag_by_section "$download_lists_via_proxy_section")" \
+                "$(get_route_target_key_by_section "$download_lists_via_proxy_section")")
+        fi
     fi
 
     config_foreach configure_section_mixed_proxy "section"
@@ -1536,13 +1710,33 @@ configure_section_mixed_proxy() {
         return 0
     fi
 
+    if is_section_degraded "$section"; then
+        log "Mixed proxy for degraded section '$section' is not created" "warn"
+        return 0
+    fi
+
     mixed_proxy_address="$(get_service_listen_address)"
     if [ -z "$mixed_proxy_address" ]; then
         log "Could not determine the listening IP address for the SOCKS proxy. The proxy will not be created." "warn"
         return 1
     fi
+    case "$mixed_proxy_address" in
+        0.0.0.0|::)
+            log "Mixed proxy for section '$section' binds to $mixed_proxy_address; this exposes the proxy on all interfaces. Ensure firewall rules restrict access." "warn"
+            ;;
+    esac
 
     config_get mixed_proxy_port "$section" "mixed_proxy_port"
+    case "${mixed_proxy_port:-}" in
+        ''|*[!0-9]*)
+            log "Invalid mixed proxy port for section '$section'; mixed proxy not created" "warn"
+            return 1
+            ;;
+    esac
+    if [ "$mixed_proxy_port" -lt 1 ] || [ "$mixed_proxy_port" -gt 65534 ]; then
+        log "Mixed proxy port for section '$section' must be between 1 and 65534 (HTTP uses port+1); mixed proxy not created" "warn"
+        return 1
+    fi
 
     local target target_key
     target="$(get_outbound_tag_by_section "$section")"
@@ -1722,10 +1916,28 @@ collect_file_matchers() {
     local type="$2"
     local prefix="$3"
 
-    local normalized="${list_file#"$prefix"}"
+    local normalized url
+    case "$prefix" in
+    remote-*)
+        # Remote lists are saved as remote-<section>-<url basename>.lst, so
+        # the URL must be normalized the same way as import_* does it
+        url="$(url_strip_fragment "$list_file")"
+        url="${url%%\?*}"
+        normalized="$(url_get_basename "$url").lst"
+        ;;
+    *)
+        normalized=$(basename "$list_file" 2>/dev/null)
+        ;;
+    esac
+    case "$normalized" in
+        ''|'.'|'..'|*/*)
+            log "Invalid list name '$list_file', skipping" "warn"
+            return 1
+            ;;
+    esac
     local stored_file="$TMP_LISTS_FOLDER/$prefix$normalized"
 
-    if ! file_exists "$stored_file" ]; then
+    if ! file_exists "$stored_file"; then
         log "List file $stored_file not found, skipping" "warn"
         return 1
     fi
@@ -1810,18 +2022,29 @@ configure_outbound_handler() {
             config_get proxy_string "$section" "proxy_string"
 
             if [ -z "$proxy_string" ]; then
-                log "Proxy string is not set. Aborted." "fatal"
-                exit 1
+                mark_section_degraded "$section" "proxy string is not set"
+                return 0
             fi
-            config=$(xray_cf_add_proxy_outbound "$config" "$section" "$proxy_string")
+            if ! config=$(xray_cf_add_proxy_outbound "$config" "$section" "$proxy_string"); then
+                mark_section_degraded "$section" "proxy link could not be parsed"
+                return 0
+            fi
             ;;
         outbound)
             local json_outbound
             config_get json_outbound "$section" "outbound_json"
-            config=$(xray_cf_add_json_outbound "$config" "$section" "$json_outbound")
+            if [ -z "$json_outbound" ]; then
+                mark_section_degraded "$section" "outbound JSON is not set"
+                return 0
+            fi
+            if ! config=$(xray_cf_add_json_outbound "$config" "$section" "$json_outbound"); then
+                mark_section_degraded "$section" "outbound JSON is invalid"
+                return 0
+            fi
             ;;
         selector | urltest | subscription)
-            local links links_var strategy interval testing_url fallback_links fallback_tag outbound_tag selector_tag
+            local links links_var strategy interval testing_url fallback_links fallback_tag outbound_tag selector_tag link
+            local sub_file=""
             if [ "$proxy_config_type" = "selector" ]; then
                 links_var="selector_proxy_links"
                 strategy="random"
@@ -1829,10 +2052,7 @@ configure_outbound_handler() {
                 links_var=""
                 strategy="leastPing"
                 # Subscription links are downloaded by list_update into a file
-                local sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
-                if [ -f "$sub_file" ]; then
-                    links=$(tr '\n' ' ' < "$sub_file")
-                fi
+                sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
             else
                 links_var="urltest_proxy_links"
                 strategy="leastPing"
@@ -1845,26 +2065,54 @@ configure_outbound_handler() {
             config_get interval "$section" "urltest_check_interval" "3m"
             config_get testing_url "$section" "urltest_testing_url" "https://www.gstatic.com/generate_204"
 
-            if [ -z "$links" ]; then
-                if [ "$proxy_config_type" = "subscription" ]; then
-                    log "Subscription links for the $section section are not downloaded yet. Aborted." "fatal"
-                else
-                    log "Proxy links of the $section section are not set. Aborted." "fatal"
+            if [ "$proxy_config_type" = "subscription" ]; then
+                if [ ! -s "$sub_file" ]; then
+                    restore_subscription_cache_if_missing "$section"
                 fi
-                exit 1
+                if [ ! -s "$sub_file" ]; then
+                    mark_section_degraded "$section" "subscription links are unavailable (download failed and no cache)"
+                    return 0
+                fi
+            elif [ -z "$links" ]; then
+                mark_section_degraded "$section" "proxy links are not set"
+                return 0
             fi
 
             if [ -n "$fallback_links" ]; then
                 log "Fallback links of the $section section: only the first one is used (Xray supports a single fallbackTag)" "warn"
-                config=$(xray_cf_add_proxy_outbound "$config" "$section-fallback-1" "$(echo "$fallback_links" | awk '{print $1}')")
-                fallback_tag="$(get_outbound_tag_by_section "$section-fallback-1")"
+                if config=$(xray_cf_add_proxy_outbound "$config" "$section-fallback-1" "$(echo "$fallback_links" | awk '{print $1}')"); then
+                    fallback_tag="$(get_outbound_tag_by_section "$section-fallback-1")"
+                else
+                    log "Fallback link of section '$section' could not be parsed; continuing without fallback" "warn"
+                fi
             fi
 
-            local i=1
-            for link in $links; do
-                config="$(xray_cf_add_proxy_outbound "$config" "$section-$i" "$link")"
+            # A link may contain spaces in its #fragment: iterate UCI list
+            # items and subscription lines without word-splitting them
+            local i=1 added=0
+            _configure_outbound_add_link() {
+                local link="$1"
+
+                if config="$(xray_cf_add_proxy_outbound "$config" "$section-$i" "$link")"; then
+                    added=$((added + 1))
+                else
+                    log "Skipping an invalid proxy link in section '$section'" "warn"
+                fi
                 i=$((i + 1))
-            done
+            }
+            if [ "$proxy_config_type" = "subscription" ]; then
+                while IFS= read -r link; do
+                    [ -z "$link" ] && continue
+                    _configure_outbound_add_link "$link"
+                done < "$sub_file"
+            else
+                config_list_foreach "$section" "$links_var" _configure_outbound_add_link
+            fi
+
+            if [ "$added" -eq 0 ]; then
+                mark_section_degraded "$section" "no valid proxy links could be parsed"
+                return 0
+            fi
 
             # Without fallbackTag a failing balancer drops the connection to
             # the default freedom outbound: its dial resolves the target
@@ -1879,8 +2127,8 @@ configure_outbound_handler() {
             fi
             ;;
         *)
-            log "Unknown proxy configuration type: '$proxy_config_type'. Aborted." "fatal"
-            exit 1
+            mark_section_degraded "$section" "unknown proxy configuration type '$proxy_config_type'"
+            return 0
             ;;
         esac
         ;;
@@ -1890,8 +2138,8 @@ configure_outbound_handler() {
 
         config_get interface_name "$section" "interface"
         if [ -z "$interface_name" ]; then
-            log "VPN interface is not set. Aborted." "fatal"
-            exit 1
+            mark_section_degraded "$section" "VPN interface is not set"
+            return 0
         fi
 
         # A Freedom outbound dials domains via the built-in DNS, which returns
@@ -1899,8 +2147,8 @@ configure_outbound_handler() {
         # sections support subnet routing only in this version
         domain_lists_present=$(jq -r 'length' "$TMP_LISTS_FOLDER/matchers/$section.domains.json" 2>/dev/null || echo 0)
         if [ "$domain_lists_present" != "0" ]; then
-            log "Domain lists of the '$section' VPN section are not supported: move them to a proxy section. Aborted." "fatal"
-            exit 1
+            mark_section_degraded "$section" "VPN sections support subnet routing only; move domain lists to a proxy section"
+            return 0
         fi
 
         config=$(xray_cf_add_interface_outbound "$config" "$section" "$interface_name")
@@ -1912,8 +2160,8 @@ configure_outbound_handler() {
         log "Connection type 'exclusion' detected for the $section section – no outbound will be created (handled via direct route rules)"
         ;;
     *)
-        log "Unknown connection type '$connection_type' for the $section section. Aborted." "fatal"
-        exit 1
+        mark_section_degraded "$section" "unknown connection type '$connection_type'"
+        return 0
         ;;
     esac
 }
@@ -1951,7 +2199,45 @@ xray_configure_dns() {
 
     config=$(xray_cm_configure_dns "$config" "$XRAY_DNS_TAG" "UseIPv4" "{}")
     config=$(xray_cf_add_fakedns_server "$config" "$fake_domains")
-    config=$(xray_cf_add_dns_servers "$config" "$dns_type" "$dns_server" "$bootstrap_dns_server")
+    local dns_config
+    dns_config=$(xray_cf_add_dns_servers "$config" "$dns_type" "$dns_server" "$bootstrap_dns_server") || {
+        log "Falling back to default UDP DNS servers after DNS configuration error" "warn"
+        dns_config=$(xray_cf_add_dns_servers "$config" "udp" "1.1.1.1" "$bootstrap_dns_server") || dns_config="$config"
+    }
+    config="$dns_config"
+
+    # Exclusion domains and proxy server hostnames must resolve to real IPs
+    # even when a proxy section's user_domains or community_lists (e.g.
+    # russia_inside) also match them: a real-DNS entry limited to these domains
+    # is placed before fakedns, so fakedns never claims them
+    local exclusion_domains="[]"
+    for section in $(get_sections_by_connection_type "exclusion"); do
+        domains=$(read_section_domains "$section")
+        if [ "$domains" != "[]" ]; then
+            exclusion_domains=$(jq -n --argjson cur "$exclusion_domains" --argjson add "$domains" '$cur + $add')
+        fi
+    done
+
+    local proxy_hosts
+    proxy_hosts=$(printf '%s\n' "$config" | jq -r '
+        .outbounds[]? | (
+            (.settings.vnext[]?.address // empty),
+            (.settings.servers[]?.address // empty),
+            (.settings.address // empty)
+        ) | select(type == "string" and length > 0)
+    ' | grep -Ev '^[0-9]+(\.[0-9]+){3}$' | grep -v ':' | jq -R -s 'split("\n") | map(select(length > 0) | "full:" + .) | unique')
+    if [ -n "$proxy_hosts" ] && [ "$proxy_hosts" != "[]" ]; then
+        exclusion_domains=$(jq -n --argjson cur "$exclusion_domains" --argjson add "$proxy_hosts" '($cur + $add) | unique')
+    fi
+
+    if [ "$exclusion_domains" != "[]" ]; then
+        config=$(printf '%s\n' "$config" | jq --argjson domains "$exclusion_domains" '
+            .dns.servers as $servers
+            | ($servers | map(select(.address != "fakedns")) | .[-1]) as $real
+            | if $real then .dns.servers = [($real + {domains: $domains})] + $servers else . end
+        ')
+    fi
+
     config=$(xray_cm_configure_fakedns "$config" "$XRAY_FAKEIP_INET4_RANGE" "$XRAY_FAKEIP_POOL_SIZE")
 }
 
@@ -2003,7 +2289,7 @@ xray_configure_route() {
     config_get routing_excluded_ips "settings" "routing_excluded_ips"
     if [ -n "$routing_excluded_ips" ]; then
         local ips_json
-        ips_json=$(uci -q get perekop.settings.routing_excluded_ips | jq -R -s 'split("\n")[:-1] | map(select(length > 0))')
+        ips_json=$(uci -q get perekop.settings.routing_excluded_ips | tr ' \t' '\n' | jq -R -s 'split("\n") | map(select(length > 0))')
         config=$(xray_cm_add_route_rule "$config" "$(jq -n \
             --arg tag "$XRAY_TPROXY_INBOUND_TAG" --arg outbound "$XRAY_DIRECT_OUTBOUND_TAG" \
             --argjson ips "$ips_json" \
@@ -2031,6 +2317,11 @@ xray_configure_route() {
 include_fully_routed_ips() {
     local section="$1"
 
+    if is_section_degraded "$section"; then
+        log "Skipping fully_routed_ips for degraded section '$section'" "warn"
+        return 0
+    fi
+
     local fully_routed_ips
     config_get fully_routed_ips "$section" "fully_routed_ips"
     if [ -z "$fully_routed_ips" ]; then
@@ -2038,7 +2329,7 @@ include_fully_routed_ips() {
     fi
 
     local ips_json
-    ips_json=$(uci -q get "perekop.$section.fully_routed_ips" | jq -R -s 'split("\n")[:-1] | map(select(length > 0))')
+    ips_json=$(uci -q get "perekop.$section.fully_routed_ips" | tr ' \t' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$' | jq -R -s 'split("\n") | map(select(length > 0))')
     if [ "$ips_json" = "[]" ]; then
         return 0
     fi
@@ -2058,13 +2349,7 @@ nft_list_all_traffic_from_ip_items() {
     local ip
 
     for ip in $(uci -q get "perekop.$section.fully_routed_ips" 2>/dev/null); do
-        if ! nft list chain inet "$NFT_TABLE_NAME" mangle | grep -q "ip saddr $ip"; then
-            nft insert rule inet "$NFT_TABLE_NAME" mangle iifname "@$NFT_INTERFACE_SET_NAME" ip saddr "$ip" \
-                meta l4proto tcp meta mark set "$NFT_FAKEIP_MARK" counter
-            nft insert rule inet "$NFT_TABLE_NAME" mangle iifname "@$NFT_INTERFACE_SET_NAME" ip saddr "$ip" \
-                meta l4proto udp meta mark set "$NFT_FAKEIP_MARK" counter
-            nft insert rule inet "$NFT_TABLE_NAME" mangle ip saddr "$ip" ip daddr @localv4 return
-        fi
+        nft_list_all_traffic_from_ip "$ip"
     done
 }
 
@@ -2117,6 +2402,11 @@ configure_routing_for_section_lists() {
 
     case "$section_connection_type" in
     proxy | vpn)
+        if is_section_degraded "$section"; then
+            log "Skipping routing for degraded section '$section'" "warn"
+            return 0
+        fi
+
         local target target_key
         target=$(get_outbound_tag_by_section "$section")
         target_key=$(get_route_target_key_by_section "$section")
@@ -2145,9 +2435,16 @@ xray_configure_experimental() {
     config=$(xray_cm_configure_api "$config" "api" "$XRAY_API_LISTEN_ADDRESS:$XRAY_API_LISTEN_PORT")
 }
 
+xray_last_good_config_path() {
+    echo "$PEREKOP_CACHE_DIR/xray-config.last-good.json"
+}
+
 xray_save_config() {
-    local xray_config_path temp_file_path current_config_hash temp_config_hash
+    local xray_config_path temp_file_path current_config_hash temp_config_hash last_good
     config_get xray_config_path "settings" "config_path" "/etc/xray/config.json"
+    last_good="$(xray_last_good_config_path)"
+    mkdir -p "$PEREKOP_CACHE_DIR"
+
     temp_file_path="$(mktemp)"
     # Xray sniffs the config format by file extension, keep the .json suffix
     rm -f "$temp_file_path"
@@ -2156,15 +2453,42 @@ xray_save_config() {
     log "Save Xray temporary config to $temp_file_path" "debug"
     xray_cm_save_config_to_file "$config" "$temp_file_path"
 
-    xray_cm_check_config "$temp_file_path"
+    if ! xray_cm_check_config "$temp_file_path"; then
+        rm -f "$temp_file_path"
+        if [ -s "$last_good" ]; then
+            log "Restoring last known good Xray config after validation failure" "error"
+            mkdir -p "$(dirname "$xray_config_path")"
+            cp "$last_good" "$xray_config_path"
+            if [ "${PEREKOP_SKIP_XRAY_RESTART:-0}" != "1" ] && [ -x /etc/init.d/xray ] && /etc/init.d/xray running >/dev/null 2>&1; then
+                log "Restarting Xray to load the restored last known good config" "warn"
+                /etc/init.d/xray restart >/dev/null 2>&1 || log "Failed to restart Xray after restoring the last known good config" "warn"
+            fi
+            log "Continuing with the last known good Xray config" "warn"
+            return 0
+        elif [ -s "$xray_config_path" ]; then
+            log "Keeping the existing Xray config after validation failure; no last known good cache is available" "error"
+            if [ "${PEREKOP_SKIP_XRAY_RESTART:-0}" != "1" ] && [ -x /etc/init.d/xray ] && /etc/init.d/xray running >/dev/null 2>&1; then
+                log "Restarting Xray to keep using the existing config" "warn"
+                /etc/init.d/xray restart >/dev/null 2>&1 || log "Failed to restart Xray after config validation failure" "warn"
+            fi
+            log "Continuing with the existing Xray config" "warn"
+            return 0
+        else
+            log "Xray config validation failed and no usable config is available" "fatal"
+            return 1
+        fi
+    fi
 
     current_config_hash=$(md5sum "$xray_config_path" 2> /dev/null | awk '{print $1}')
     temp_config_hash=$(md5sum "$temp_file_path" | awk '{print $1}')
     if [ "$current_config_hash" != "$temp_config_hash" ]; then
         log "Xray configuration has changed and will be updated"
+        mkdir -p "$(dirname "$xray_config_path")"
         mv "$temp_file_path" "$xray_config_path"
+        cp "$xray_config_path" "$last_good"
     else
         log "Xray configuration is unchanged"
+        cp "$xray_config_path" "$last_good" 2>/dev/null || cp "$temp_file_path" "$last_good"
         rm -f "$temp_file_path"
     fi
 }
@@ -2173,8 +2497,25 @@ xray_apply_balancer_overrides() {
     # Re-apply the pinned outbounds after a core restart:
     # "xray api bo" overrides live in the core memory only
     local section selector_selected auto_selected pin balancer_tag
+    local sections_with_overrides="" attempt
 
-    for section in $(uci show perekop 2>/dev/null | grep "^perekop\..*\.type='section'" | cut -d. -f2 | cut -d= -f1 | cut -d"'" -f1); do
+    for section in $(uci show perekop 2>/dev/null | grep "=section" | cut -d. -f2 | cut -d= -f1); do
+        selector_selected="$(uci -q get "perekop.$section.selector_selected")"
+        auto_selected="$(uci -q get "perekop.$section.auto_selected")"
+        if [ -n "$selector_selected" ] || [ -n "$auto_selected" ]; then
+            sections_with_overrides="$sections_with_overrides $section"
+        fi
+    done
+
+    [ -z "$sections_with_overrides" ] && return 0
+
+    # The API needs a moment after the core (re)start: wait up to 5 seconds
+    for attempt in 1 2 3 4 5; do
+        xray api statssys -s "$XRAY_API_LISTEN_ADDRESS:$XRAY_API_LISTEN_PORT" > /dev/null 2>&1 && break
+        sleep 1
+    done
+
+    for section in $sections_with_overrides; do
         selector_selected="$(uci -q get "perekop.$section.selector_selected")"
         auto_selected="$(uci -q get "perekop.$section.auto_selected")"
 
@@ -2193,6 +2534,157 @@ xray_apply_balancer_overrides() {
     done
 }
 
+
+# Cleanup/doctor
+restore_xray_init_patch() {
+    if [ -f /etc/init.d/xray ] && grep -q GOMEMLIMIT /etc/init.d/xray 2>/dev/null; then
+        xray_restore_init_memlimit
+        log "Restored the stock xray init script" "info"
+    fi
+}
+
+# Hand xray service config back to stock: without datadir the init
+# falls back to /usr/share/xray. Only a config we generated is removed.
+xray_restore_service_config() {
+    local xray_config_path
+    config_get xray_config_path "settings" "config_path" "/etc/xray/config.json"
+    if [ -f "$xray_config_path" ] && grep -q '"tproxy-in"' "$xray_config_path" 2>/dev/null; then
+        rm -f "$xray_config_path"
+        log "Removed perekop-generated xray config: $xray_config_path" "info"
+    fi
+    uci -q delete xray.config.conffiles
+    uci -q delete xray.config.datadir
+    uci -q delete xray.config.memlimit
+    uci -q delete xray.config.gogc
+    uci -q commit xray 2>/dev/null || true
+}
+
+cleanup_nftablesd_perekop() {
+    local f
+    for f in /etc/nftables.d/*perekop* /etc/nftables.d/*Perekop*; do
+        [ -e "$f" ] || continue
+        rm -f "$f"
+        log "Removed nftables.d include: $f" "warn"
+    done
+}
+
+perekop_cleanup() {
+    log "Cleaning perekop runtime state and leftovers" "info"
+
+    if [ -f /var/run/perekop_list_update.pid ]; then
+        local pid
+        pid=$(cat /var/run/perekop_list_update.pid 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+        fi
+        rm -f /var/run/perekop_list_update.pid
+    fi
+
+    remove_cron_job 2>/dev/null || (crontab -l 2>/dev/null | grep -v "/usr/bin/perekop" | crontab - 2>/dev/null || true)
+
+    if nft list table inet "$NFT_TABLE_NAME" >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE_NAME" 2>/dev/null || true
+        log "Deleted nft table $NFT_TABLE_NAME" "info"
+    fi
+    cleanup_nftablesd_perekop
+
+    if ip rule list 2>/dev/null | grep -q "perekop"; then
+        ip rule del fwmark "$NFT_FAKEIP_MARK"/"$NFT_FAKEIP_MARK" table "$RT_TABLE_NAME" priority 105 2>/dev/null || true
+        log "Removed perekop ip rule" "info"
+    fi
+    if ip route list table "$RT_TABLE_NAME" >/dev/null 2>&1; then
+        ip route flush table "$RT_TABLE_NAME" 2>/dev/null || true
+    fi
+    if grep -q "105 perekop" /etc/iproute2/rt_tables 2>/dev/null; then
+        sed -i "/105 perekop/d" /etc/iproute2/rt_tables 2>/dev/null || true
+        log "Removed perekop rt_tables entry" "info"
+    fi
+
+    dnsmasq_restore 2>/dev/null || true
+    restore_xray_init_patch
+    xray_restore_service_config
+
+    rm -rf "$TMP_XRAY_FOLDER" "$TMP_LISTS_FOLDER" "$TMP_RULESET_FOLDER" 2>/dev/null || true
+    rm -rf "$PEREKOP_CACHE_DIR" /etc/perekop/cache 2>/dev/null || true
+    rmdir /etc/perekop 2>/dev/null || true
+
+    /etc/init.d/xray stop 2>/dev/null || true
+
+    log "Cleanup complete. If networking is still affected, check /etc/config/dhcp, ip rule, nftables, and dnsmasq state." "info"
+}
+
+perekop_doctor() {
+    local problems=0
+
+    echo "=== perekop doctor ==="
+
+    if uci_get "dhcp" "@dnsmasq[0]" "server" 2>/dev/null | grep -q "$XRAY_DNS_INBOUND_ADDRESS"; then
+        echo "[problem] dnsmasq still points at $XRAY_DNS_INBOUND_ADDRESS"
+        problems=$((problems + 1))
+    else
+        echo "[ok] dnsmasq does not point at perekop DNS inbound"
+    fi
+
+    if ip rule list 2>/dev/null | grep -q "perekop"; then
+        echo "[problem] stale perekop ip rule exists"
+        ip rule list 2>/dev/null | grep "perekop" | sed 's/^/  /'
+        problems=$((problems + 1))
+    else
+        echo "[ok] no stale perekop ip rule"
+    fi
+
+    if nft list table inet "$NFT_TABLE_NAME" >/dev/null 2>&1; then
+        echo "[warn] nft table $NFT_TABLE_NAME exists"
+    else
+        echo "[ok] nft table $NFT_TABLE_NAME is absent"
+    fi
+
+    local f
+    for f in /etc/nftables.d/*perekop* /etc/nftables.d/*Perekop*; do
+        [ -e "$f" ] || continue
+        echo "[problem] nftables.d perekop include exists: $f"
+        problems=$((problems + 1))
+    done
+
+    if crontab -l 2>/dev/null | grep -q "/usr/bin/perekop"; then
+        echo "[warn] perekop cron entries exist:"
+        crontab -l 2>/dev/null | grep "/usr/bin/perekop" | sed 's/^/  /'
+    else
+        echo "[ok] no perekop cron entries"
+    fi
+
+    if [ -f /var/run/perekop_list_update.pid ]; then
+        echo "[warn] list_update pid file exists: /var/run/perekop_list_update.pid"
+    fi
+
+    if [ -s "$(xray_last_good_config_path 2>/dev/null)" ]; then
+        echo "[ok] last known good Xray config cache exists"
+    else
+        echo "[warn] last known good Xray config cache is missing"
+    fi
+
+    if [ -f /etc/init.d/xray ] && grep -q GOMEMLIMIT /etc/init.d/xray 2>/dev/null; then
+        echo "[warn] xray init script contains GOMEMLIMIT patch"
+    else
+        echo "[ok] xray init script has no GOMEMLIMIT patch marker"
+    fi
+
+    for cmd in xray jq curl nft ip; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            echo "[ok] dependency available: $cmd"
+        else
+            echo "[problem] missing dependency: $cmd"
+            problems=$((problems + 1))
+        fi
+    done
+
+    if [ "$problems" -gt 0 ]; then
+        echo "Doctor found $problems problem(s). Run '/usr/bin/perekop cleanup' to remove perekop leftovers."
+        return 1
+    fi
+
+    echo "No critical leftovers detected."
+}
 
 # Diagnostics
 check_proxy() {
@@ -2259,10 +2751,16 @@ check_proxy() {
     # inbound routed to the first proxy outbound is started instead
     local temp_config temp_port temp_pid response
     temp_config=$(mktemp)
-    temp_port=$((20000 + RANDOM % 20000))
+    # Xray sniffs the config format by file extension, keep the .json suffix
+    rm -f "$temp_config"
+    temp_config="${temp_config}.json"
+    temp_port=$(awk 'BEGIN{srand();print 20000+int(rand()*20000)}')
 
+    # Balancer sections have no outbound named after the section: their
+    # members are named <section>-<n>-out, so fall back to that prefix
     jq -n \
-        --argjson outbound "$(jq -c --arg tag "$first_outbound_tag" '.outbounds[] | select(.tag == $tag)' "$xray_config_path")" \
+        --argjson outbound "$(jq -c --arg tag "$first_outbound_tag" --arg prefix "${first_outbound_section}-" \
+            'first(.outbounds[] | select(.tag == $tag or (.tag | startswith($prefix))))' "$xray_config_path")" \
         --argjson port "$temp_port" \
         '{
             "log": {"loglevel": "error"},
@@ -2321,10 +2819,7 @@ check_nft() {
     check_domain_list_contains() {
         local section="$1"
 
-        config_get_bool domain_list_enabled "$section" "domain_list_enabled" "0"
-        if [ "$domain_list_enabled" -eq 1 ]; then
-            config_list_foreach "$section" "domain_list" check_domain_value
-        fi
+        config_list_foreach "$section" "community_lists" check_domain_value
     }
 
     check_domain_value() {
@@ -2462,10 +2957,18 @@ get_xray_features() {
 
 get_system_info() {
     local perekop_version perekop_latest_version luci_app_version xray_version openwrt_version device_model
+    local version_cache="/tmp/perekop_latest_version.cache"
 
     perekop_version="$PEREKOP_VERSION"
 
-    perekop_latest_version=$(curl -m 3 -s https://api.github.com/repos/tangenx/perekop/releases/latest | grep '"tag_name":' | cut -d'"' -f4)
+    # The GitHub API is rate limited (60 req/h), so cache for an hour
+    if [ -f "$version_cache" ] &&
+        [ $(( $(date +%s) - $(date -r "$version_cache" +%s 2> /dev/null || echo 0) )) -lt 3600 ]; then
+        perekop_latest_version=$(cat "$version_cache")
+    else
+        perekop_latest_version=$(curl -m 3 -s https://api.github.com/repos/tangenx/perekop/releases/latest | grep '"tag_name":' | cut -d'"' -f4)
+        [ -n "$perekop_latest_version" ] && printf '%s' "$perekop_latest_version" > "$version_cache"
+    fi
     [ -z "$perekop_latest_version" ] && perekop_latest_version="unknown"
 
     if [ -f /www/luci-static/resources/view/perekop/main.js ]; then
@@ -2491,7 +2994,14 @@ get_system_info() {
         device_model="unknown"
     fi
 
-    echo "{\"perekop_version\": \"$perekop_version\", \"perekop_latest_version\": \"$perekop_latest_version\", \"luci_app_version\": \"$luci_app_version\", \"xray_version\": \"$xray_version\", \"openwrt_version\": \"$openwrt_version\", \"device_model\": \"$device_model\"}" | jq .
+    jq -n \
+        --arg perekop_version "$perekop_version" \
+        --arg perekop_latest_version "$perekop_latest_version" \
+        --arg luci_app_version "$luci_app_version" \
+        --arg xray_version "$xray_version" \
+        --arg openwrt_version "$openwrt_version" \
+        --arg device_model "$device_model" \
+        '{perekop_version:$perekop_version,perekop_latest_version:$perekop_latest_version,luci_app_version:$luci_app_version,xray_version:$xray_version,openwrt_version:$openwrt_version,device_model:$device_model}'
 }
 
 get_xray_status() {
@@ -2538,6 +3048,7 @@ show_config() {
         -e 's/\(list urltest_proxy_links\).*/\1 '\''MASKED'\''/g' \
         -e 's/\(list urltest_fallback_links\).*/\1 '\''MASKED'\''/g' \
         -e 's/\(list selector_proxy_links\).*/\1 '\''MASKED'\''/g' \
+        -e 's/\(option subscription_url\).*/\1 '\''MASKED'\''/g' \
         -e "s@\\(option dns_server '[^/]*\\)/[^']*'@\\1/MASKED'@g" \
         -e "s@\\(option domain_resolver_dns_server '[^/]*\\)/[^']*'@\\1/MASKED'@g" \
             "$PEREKOP_CONFIG" > "$tmp_config"
@@ -2633,7 +3144,15 @@ check_dns_available() {
     config_foreach check_dhcp_has_perekop_dns dnsmasq
     config_load "$PEREKOP_CONFIG"
 
-    echo "{\"dns_type\":\"$dns_type\",\"dns_server\":\"$display_dns_server\",\"dns_status\":$dns_status,\"dns_on_router\":$dns_on_router,\"bootstrap_dns_server\":\"$bootstrap_dns_server\",\"bootstrap_dns_status\":$bootstrap_dns_status,\"dhcp_config_status\":$dhcp_config_status}" | jq .
+    jq -n \
+        --arg dns_type "$dns_type" \
+        --arg dns_server "$display_dns_server" \
+        --argjson dns_status "${dns_status:-0}" \
+        --argjson dns_on_router "${dns_on_router:-0}" \
+        --arg bootstrap_dns_server "$bootstrap_dns_server" \
+        --argjson bootstrap_dns_status "${bootstrap_dns_status:-0}" \
+        --argjson dhcp_config_status "${dhcp_config_status:-0}" \
+        '{dns_type:$dns_type,dns_server:$dns_server,dns_status:$dns_status,dns_on_router:$dns_on_router,bootstrap_dns_server:$bootstrap_dns_server,bootstrap_dns_status:$bootstrap_dns_status,dhcp_config_status:$dhcp_config_status}'
 }
 
 check_dhcp_has_perekop_dns() {
@@ -2775,12 +3294,18 @@ xray_watchdog() {
     local statssys
     statssys=$(xray api statssys -s "$XRAY_API_LISTEN_ADDRESS:$XRAY_API_LISTEN_PORT" 2>/dev/null)
     if [ -n "$statssys" ]; then
-        # statssys prints "Sys: 123456 bytes" lines; pick the Go Sys line
-        sys_kb=$(echo "$statssys" | awk '/^Sys:/ {print int($2/1024)}')
+        # statssys prints JSON ({"Sys":123456,...}); older builds print
+        # plain "Sys: 123456 bytes" lines
+        sys_kb=$(printf '%s\n' "$statssys" | jq -r '.sys // .Sys // empty' 2>/dev/null)
+        if [ -n "$sys_kb" ]; then
+            sys_kb=$((sys_kb / 1024))
+        else
+            sys_kb=$(printf '%s\n' "$statssys" | awk '/^Sys:/ {print int($2/1024)}')
+        fi
     fi
 
     local pid
-    pid="$(pgrep -f "^/usr/bin/xray" | head -n 1)"
+    pid="$(pidof xray | awk '{print $1}')"
     if [ -n "$pid" ]; then
         rss_kb=$(awk '/^VmRSS/ {print $2}' /proc/"$pid"/status 2>/dev/null)
     fi
@@ -2798,6 +3323,8 @@ xray_watchdog() {
     if [ "$rss_mb" -ge "$threshold" ]; then
         log "xray_watchdog: memory ${rss_mb} MB >= ${threshold} MB, restarting xray (pid=$pid sys=${sys_kb}KB rss=${rss_kb}KB)" "warn"
         /etc/init.d/xray restart
+        # Balancer overrides live in the core memory only
+        xray_apply_balancer_overrides
         log "xray_watchdog: xray restarted" "info"
     else
         log "xray_watchdog: memory ${rss_mb} MB < ${threshold} MB, ok" "debug"
@@ -2833,8 +3360,8 @@ xray_api() {
         xray api statsquery -s "$XRAY_API_URL" 2> /dev/null | jq '{
             uplink: ([.stat[]? | select(.name == "inbound>>>tproxy-in>>>traffic>>>uplink") | .value] | add // 0),
             downlink: ([.stat[]? | select(.name == "inbound>>>tproxy-in>>>traffic>>>downlink") | .value] | add // 0),
-            outbound: (reduce (.stat // [])[] as $s ({};
-                ($s.name | select(startswith("outbound>>>")) | split(">>>")) as $p |
+            outbound: (reduce ((.stat // [])[] | select(.name | startswith("outbound>>>"))) as $s ({};
+                ($s.name | split(">>>")) as $p |
                 . + {($p[1]): ((.[$p[1]] // {}) + {($p[3]): ($s.value // 0)})}))
         }'
         ;;
@@ -2863,6 +3390,12 @@ xray_api() {
 }
 
 xray_api_get_proxies() {
+    local xray_config_path active_tags=""
+    config_get xray_config_path "settings" "config_path" "/etc/xray/config.json"
+    if [ -f "$xray_config_path" ]; then
+        active_tags=$(jq -r '.outbounds[]?.tag // empty' "$xray_config_path" 2>/dev/null)
+    fi
+
     # Groups with the current selection and their outbounds, based on UCI and
     # the live balancer state
     _xray_api_proxies_cb() {
@@ -2873,7 +3406,8 @@ xray_api_get_proxies() {
 
         [ "$connection_type" != "proxy" ] && return 0
 
-        local links_var links outbounds_json="[]" names_json="[]" i=1 outbound_tag link_name
+        local links_var outbounds_json="[]" names_json="[]" i=1 outbound_tag link_name link
+        local sub_file=""
         case "$proxy_config_type" in
         selector)
             links_var="selector_proxy_links"
@@ -2883,10 +3417,7 @@ xray_api_get_proxies() {
             ;;
         subscription)
             links_var=""
-            local sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
-            if [ -f "$sub_file" ]; then
-                links=$(tr '\n' ' ' < "$sub_file")
-            fi
+            sub_file="$TMP_LISTS_FOLDER/subscription-$section.lst"
             ;;
         url | outbound)
             # A single outbound is listed as its own one-entry group, so the
@@ -2902,12 +3433,14 @@ xray_api_get_proxies() {
             ;;
         esac
 
-        if [ -n "$links_var" ]; then
-            config_get links "$section" "$links_var"
-        fi
+        _xray_api_proxies_add_link() {
+            local link="$1"
 
-        for link in $links; do
             outbound_tag="$(get_outbound_tag_by_section "$section-$i")"
+            i=$((i + 1))
+            if [ -n "$active_tags" ] && ! printf '%s\n' "$active_tags" | grep -qxF "$outbound_tag"; then
+                return 0
+            fi
             outbounds_json=$(jq -n --argjson cur "$outbounds_json" --arg tag "$outbound_tag" '$cur + [$tag]')
             # Display name = #fragment of the proxy link (decoded by the
             # frontend). Needed for subscription: the frontend has no
@@ -2915,8 +3448,20 @@ xray_api_get_proxies() {
             link_name="${link##*#}"
             [ "$link_name" != "$link" ] && [ -n "$link_name" ] || link_name="$outbound_tag"
             names_json=$(jq -n --argjson cur "$names_json" --arg name "$link_name" '$cur + [$name]')
-            i=$((i + 1))
-        done
+        }
+
+        # A link may contain spaces in its #fragment: iterate UCI list items
+        # and subscription lines without word-splitting them
+        if [ "$proxy_config_type" = "subscription" ]; then
+            if [ -f "$sub_file" ]; then
+                while IFS= read -r link; do
+                    [ -z "$link" ] && continue
+                    _xray_api_proxies_add_link "$link"
+                done < "$sub_file"
+            fi
+        else
+            config_list_foreach "$section" "$links_var" _xray_api_proxies_add_link
+        fi
 
         # The live balancer state: the pinned outbound and the outbound the
         # strategy would choose on its own
@@ -2964,6 +3509,12 @@ xray_api_set_group_proxy() {
         echo '{"error":"group required"}' | jq .
         return 1
     fi
+    case "$group" in
+        *[!A-Za-z0-9_.-]*|'')
+            echo '{"error":"invalid group"}' | jq .
+            return 1
+            ;;
+    esac
 
     local balancer_tag
     balancer_tag="$(get_outbound_tag_by_section "$group")"
@@ -2974,15 +3525,22 @@ xray_api_set_group_proxy() {
             uci -q delete "perekop.$group.selector_selected"
             uci -q delete "perekop.$group.auto_selected"
             uci commit perekop
-            echo "{\"success\":true,\"group\":\"$group\",\"proxy\":\"auto\"}" | jq .
+            jq -n --arg group "$group" '{"success":true,"group":$group,"proxy":"auto"}'
             return 0
         fi
-        echo "{\"success\":false,\"error\":\"balancer_override_failed\"}" | jq .
+        jq -n '{"success":false,"error":"balancer_override_failed"}'
         return 1
     fi
 
+    case "$proxy_tag" in
+        *[!A-Za-z0-9_.:-]*|'')
+            echo '{"error":"invalid proxy tag"}' | jq .
+            return 1
+            ;;
+    esac
+
     if ! xray api bo -s "$XRAY_API_URL" -b "$balancer_tag" "$proxy_tag" > /dev/null 2>&1; then
-        echo "{\"success\":false,\"error\":\"balancer_override_failed\"}" | jq .
+        jq -n '{"success":false,"error":"balancer_override_failed"}'
         return 1
     fi
 
@@ -2991,14 +3549,14 @@ xray_api_set_group_proxy() {
     uci -q delete "perekop.$group.auto_selected"
     uci commit perekop
 
-    echo "{\"success\":true,\"group\":\"$group\",\"proxy\":\"$proxy_tag\"}" | jq .
+    jq -n --arg group "$group" --arg proxy "$proxy_tag" '{"success":true,"group":$group,"proxy":$proxy}'
 }
 
 # Runtime state of the core for the dashboard system info widget
 xray_api_get_runtime_info() {
     local pid memory=0 uptime=0 connections=0
 
-    pid="$(pgrep -f "^/usr/bin/xray" | head -n 1)"
+    pid="$(pidof xray | awk '{print $1}')"
     if [ -n "$pid" ]; then
         memory=$(awk '/^VmRSS/ {print $2}' /proc/"$pid"/status 2>/dev/null)
         memory=$((memory * 1024))
@@ -3023,16 +3581,23 @@ xray_api_test_group_delay() {
         echo '{"error":"group required"}' | jq .
         return 1
     fi
+    case "$group" in
+        *[!A-Za-z0-9_.-]*|'')
+            echo '{"error":"invalid group"}' | jq .
+            return 1
+            ;;
+    esac
 
     local connection_type proxy_config_type
     config_get connection_type "$group" "connection_type"
     config_get proxy_config_type "$group" "proxy_config_type"
     if [ "$connection_type" != "proxy" ]; then
-        echo "{\"error\":\"$group is not a proxy section\"}" | jq .
+        jq -n --arg group "$group" '{"error":($group + " is not a proxy section")}'
         return 1
     fi
 
-    local balancer_tag port links_var links tags="" outbound_tag
+    local balancer_tag port links_var tags="" outbound_tag link
+    local sub_file=""
     case "$proxy_config_type" in
     selector)
         links_var="selector_proxy_links"
@@ -3042,25 +3607,51 @@ xray_api_test_group_delay() {
         links_var="urltest_proxy_links"
         balancer_tag="$(get_outbound_tag_by_section "$group")"
         ;;
+    subscription)
+        links_var=""
+        balancer_tag="$(get_outbound_tag_by_section "$group")"
+        sub_file="$TMP_LISTS_FOLDER/subscription-$group.lst"
+        ;;
     url | outbound)
         links_var=""
         tags="$(get_outbound_tag_by_section "$group")"
         balancer_tag="$group-latency"
         ;;
     *)
-        echo "{\"error\":\"$group has no testable outbounds\"}" | jq .
+        jq -n --arg group "$group" '{"error":($group + " has no testable outbounds")}'
         return 1
         ;;
     esac
 
-    local i=1
-    if [ -n "$links_var" ]; then
-        config_get links "$group" "$links_var"
+    # A link may contain spaces in its #fragment: iterate UCI list items and
+    # subscription lines without word-splitting them
+    local xray_config_path active_tags=""
+    config_get xray_config_path "settings" "config_path" "/etc/xray/config.json"
+    if [ -f "$xray_config_path" ]; then
+        active_tags=$(jq -r '.outbounds[]?.tag // empty' "$xray_config_path" 2>/dev/null)
     fi
-    for link in $links; do
-        tags="$tags $(get_outbound_tag_by_section "$group-$i")"
+    local i=1
+    _xray_api_test_group_add_link() {
+        local link="$1"
+        local candidate_tag
+
+        candidate_tag="$(get_outbound_tag_by_section "$group-$i")"
         i=$((i + 1))
-    done
+        if [ -n "$active_tags" ] && ! printf '%s\n' "$active_tags" | grep -qxF "$candidate_tag"; then
+            return 0
+        fi
+        tags="$tags $candidate_tag"
+    }
+    if [ "$proxy_config_type" = "subscription" ]; then
+        if [ -f "$sub_file" ]; then
+            while IFS= read -r link; do
+                [ -z "$link" ] && continue
+                _xray_api_test_group_add_link "$link"
+            done < "$sub_file"
+        fi
+    elif [ -n "$links_var" ]; then
+        config_list_foreach "$group" "$links_var" _xray_api_test_group_add_link
+    fi
 
     port="$(get_latency_socks_port "$group")"
     if [ -z "$port" ]; then
@@ -3118,7 +3709,8 @@ xray_api_test_group_delay() {
     local applied=""
     local manual_selected
     manual_selected="$(uci -q get "perekop.$group.selector_selected")"
-    if [ "$proxy_config_type" = "urltest" ] && [ -z "$manual_selected" ] && [ -n "$best_tag" ]; then
+    if { [ "$proxy_config_type" = "urltest" ] || [ "$proxy_config_type" = "subscription" ]; } &&
+        [ -z "$manual_selected" ] && [ -n "$best_tag" ]; then
         if xray api bo -s "$XRAY_API_URL" -b "$balancer_tag" "$best_tag" > /dev/null 2>&1; then
             applied="$best_tag"
             uci set "perekop.$group.auto_selected=$best_tag"
@@ -3186,7 +3778,14 @@ check_xray() {
         xray_ports_listening=1
     fi
 
-    echo "{\"xray_installed\":$xray_installed,\"xray_version_ok\":$xray_version_ok,\"xray_service_exist\":$xray_service_exist,\"xray_autostart_disabled\":$xray_autostart_disabled,\"xray_process_running\":$xray_process_running,\"xray_ports_listening\":$xray_ports_listening}" | jq .
+    jq -n \
+        --argjson xray_installed "${xray_installed:-0}" \
+        --argjson xray_version_ok "${xray_version_ok:-0}" \
+        --argjson xray_service_exist "${xray_service_exist:-0}" \
+        --argjson xray_autostart_disabled "${xray_autostart_disabled:-0}" \
+        --argjson xray_process_running "${xray_process_running:-0}" \
+        --argjson xray_ports_listening "${xray_ports_listening:-0}" \
+        '{xray_installed:$xray_installed,xray_version_ok:$xray_version_ok,xray_service_exist:$xray_service_exist,xray_autostart_disabled:$xray_autostart_disabled,xray_process_running:$xray_process_running,xray_ports_listening:$xray_ports_listening}'
 }
 
 
@@ -3546,6 +4145,8 @@ Available commands:
     get_xray_features       Get the features of the installed Xray in JSON format
     check_dns_available     Check DNS server availability
     global_check            Run global system check
+    doctor                  Diagnose common perekop leftovers and configuration problems
+    cleanup                 Stop perekop and remove runtime/cache/leftovers (recovery/uninstall aid)
 EOF
 }
 
@@ -3621,6 +4222,12 @@ check_dns_available)
     ;;
 global_check)
     global_check "${2:-}"
+    ;;
+doctor)
+    perekop_doctor
+    ;;
+cleanup)
+    perekop_cleanup
     ;;
 *)
     show_help

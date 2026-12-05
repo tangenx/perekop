@@ -27,10 +27,15 @@
 #######################################
 xray_cm_init_config() {
     local enable_stats="${1:-1}"
+    # Level 0 (tproxy/general): bounded buffer (16 KB vs 512 KB default) and
+    # shorter idle timeout (60s vs 300s) for low-RAM routers.
+    # Level 1 (dns-in): 5s connIdle so each ephemeral UDP DNS query from
+    # dnsmasq does not hold goroutines alive for 5 minutes.
+    local levels='"levels":{"0":{"handshake":4,"connIdle":60,"uplinkOnly":2,"downlinkOnly":2,"bufferSize":16},"1":{"handshake":4,"connIdle":5,"uplinkOnly":0,"downlinkOnly":0,"bufferSize":4}}'
     if [ "$enable_stats" = "1" ]; then
-        echo '{"stats":{},"log":{},"dns":{},"fakeDns":{},"inbounds":[],"outbounds":[],"routing":{"domainStrategy":"AsIs","rules":[]},"balancers":[],"policy":{"system":{"statsInboundUplink":true,"statsInboundDownlink":true,"statsOutboundUplink":true,"statsOutboundDownlink":true}},"api":{}}'
+        echo "{\"stats\":{},\"log\":{},\"dns\":{},\"fakeDns\":{},\"inbounds\":[],\"outbounds\":[],\"routing\":{\"domainStrategy\":\"AsIs\",\"rules\":[]},\"policy\":{${levels},\"system\":{\"statsInboundUplink\":true,\"statsInboundDownlink\":true,\"statsOutboundUplink\":true,\"statsOutboundDownlink\":true}},\"api\":{}}"
     else
-        echo '{"log":{},"dns":{},"fakeDns":{},"inbounds":[],"outbounds":[],"routing":{"domainStrategy":"AsIs","rules":[]},"balancers":[],"policy":{"system":{"statsInboundUplink":false,"statsInboundDownlink":false,"statsOutboundUplink":false,"statsOutboundDownlink":false}},"api":{}}'
+        echo "{\"log\":{},\"dns\":{},\"fakeDns\":{},\"inbounds\":[],\"outbounds\":[],\"routing\":{\"domainStrategy\":\"AsIs\",\"rules\":[]},\"policy\":{${levels},\"system\":{\"statsInboundUplink\":false,\"statsInboundDownlink\":false,\"statsOutboundUplink\":false,\"statsOutboundDownlink\":false}},\"api\":{}}"
     fi
 }
 
@@ -144,6 +149,21 @@ xray_cm_add_outbound() {
 }
 
 #######################################
+# Check that a value is a TCP port number.
+# Arguments:
+#   port: string
+# Returns:
+#   0 when the port is an integer in 1..65535, 1 otherwise
+#######################################
+xray_cm_valid_port() {
+    local port="$1"
+    case "$port" in
+    '' | 0* | *[!0-9]*) return 1 ;;
+    esac
+    [ "$port" -le 65535 ]
+}
+
+#######################################
 # Build a Freedom (direct) outbound JSON.
 # Arguments:
 #   tag: string, outbound tag
@@ -159,7 +179,8 @@ xray_cm_build_freedom_outbound() {
     local domain_strategy="$3"
     local redirect="$4"
 
-    local json='{"protocol":"freedom","tag":"'"$tag"'","settings":{}}'
+    local json
+    json=$(jq -nc --arg tag "$tag" '{"protocol": "freedom", "tag": $tag, "settings": {}}')
 
     if [ -n "$redirect" ]; then
         json=$(printf '%s\n' "$json" | jq --arg redirect "$redirect" '.settings.redirect = $redirect')
@@ -186,7 +207,7 @@ xray_cm_build_freedom_outbound() {
 xray_cm_build_blackhole_outbound() {
     local tag="$1"
 
-    echo '{"protocol":"blackhole","tag":"'"$tag"'","settings":{}}'
+    jq -nc --arg tag "$tag" '{"protocol": "blackhole", "tag": $tag, "settings": {}}'
 }
 
 #######################################
@@ -202,7 +223,7 @@ xray_cm_build_dns_outbound() {
 
     # nonIPQuery "drop": HTTPS (type 65) and other non-A/AAAA queries are
     # discarded, same as the sing-box query_type HTTPS reject rules
-    echo '{"protocol":"dns","tag":"'"$tag"'","settings":{"nonIPQuery":"drop"}}'
+    jq -nc --arg tag "$tag" '{"protocol": "dns", "tag": $tag, "settings": {"nonIPQuery": "drop"}}'
 }
 
 #######################################
@@ -223,16 +244,13 @@ xray_cm_build_socks_outbound() {
     local username="$4"
     local password="$5"
 
-    local server='{"address":"'"$host"'","port":'"$port"',"users":[]}'
+    xray_cm_valid_port "$port" || return 1
 
-    if [ -n "$username" ]; then
-        server=$(printf '%s\n' "$server" | jq --arg user "$username" --arg pass "$password" \
-            '.users = [{"user": $user, "pass": $pass}]')
-    else
-        server=$(printf '%s\n' "$server" | jq 'del(.users)')
-    fi
-
-    echo '{"protocol":"socks","tag":"'"$tag"'","settings":{"servers":['"$server"']}}'
+    jq -nc --arg tag "$tag" --arg host "$host" --argjson port "$port" \
+        --arg user "$username" --arg pass "$password" '
+        {"protocol": "socks", "tag": $tag,
+         "settings": {"servers": [{"address": $host, "port": $port}]}} |
+        (if $user != "" then .settings.servers[0].users = [{"user": $user, "pass": $pass}] else . end)'
 }
 
 #######################################
@@ -253,12 +271,12 @@ xray_cm_build_shadowsocks_outbound() {
     local method="$4"
     local password="$5"
 
-    local server
-    server=$(jq -n --arg host "$host" --argjson port "$port" \
-        --arg method "$method" --arg password "$password" \
-        '{"address": $host, "port": $port, "method": $method, "password": $password}')
+    xray_cm_valid_port "$port" || return 1
 
-    echo '{"protocol":"shadowsocks","tag":"'"$tag"'","settings":{"servers":['"$server"']}}'
+    jq -nc --arg tag "$tag" --arg host "$host" --argjson port "$port" \
+        --arg method "$method" --arg password "$password" '
+        {"protocol": "shadowsocks", "tag": $tag,
+         "settings": {"servers": [{"address": $host, "port": $port, "method": $method, "password": $password}]}}'
 }
 
 #######################################
@@ -279,16 +297,13 @@ xray_cm_build_vless_outbound() {
     local uuid="$4"
     local flow="$5"
 
-    local user
-    user=$(jq -n --arg id "$uuid" --arg flow "$flow" '
-        {"id": $id, "encryption": "none"} +
-        (if $flow != "" then {"flow": $flow} else {} end)')
+    xray_cm_valid_port "$port" || return 1
 
-    local vnext
-    vnext=$(jq -n --arg host "$host" --argjson port "$port" --argjson users "[$user]" \
-        '{"address": $host, "port": $port, "users": $users}')
-
-    echo '{"protocol":"vless","tag":"'"$tag"'","settings":{"vnext":['"$vnext"']}}'
+    jq -nc --arg tag "$tag" --arg host "$host" --argjson port "$port" \
+        --arg id "$uuid" --arg flow "$flow" '
+        {"protocol": "vless", "tag": $tag,
+         "settings": {"vnext": [{"address": $host, "port": $port,
+            "users": [({"id": $id, "encryption": "none"} + (if $flow != "" then {"flow": $flow} else {} end))]}]}}'
 }
 
 #######################################
@@ -307,11 +322,11 @@ xray_cm_build_trojan_outbound() {
     local port="$3"
     local password="$4"
 
-    local server
-    server=$(jq -n --arg host "$host" --argjson port "$port" --arg password "$password" \
-        '{"address": $host, "port": $port, "password": $password}')
+    xray_cm_valid_port "$port" || return 1
 
-    echo '{"protocol":"trojan","tag":"'"$tag"'","settings":{"servers":['"$server"']}}'
+    jq -nc --arg tag "$tag" --arg host "$host" --argjson port "$port" --arg password "$password" '
+        {"protocol": "trojan", "tag": $tag,
+         "settings": {"servers": [{"address": $host, "port": $port, "password": $password}]}}'
 }
 
 #######################################
@@ -333,6 +348,8 @@ xray_cm_build_hysteria2_outbound() {
     local password="$4"
     local obfs="$5"
     local obfs_password="$6"
+
+    xray_cm_valid_port "$port" || return 1
 
     local json
     json=$(jq -n --arg tag "$tag" --arg host "$host" --argjson port "$port" \
@@ -392,7 +409,7 @@ xray_cm_set_tls_for_outbound() {
 
     printf '%s\n' "$config" | jq --arg tag "$tag" --argjson tls "$tls" '
         (.outbounds[] | select(.tag == $tag) | .streamSettings) |=
-            ((. // {}) + {"network": "raw", "security": "tls", "tlsSettings": $tls})
+            ({"network": "raw"} + (. // {}) + {"security": "tls", "tlsSettings": $tls})
     '
 }
 
@@ -425,7 +442,7 @@ xray_cm_set_reality_for_outbound() {
 
     printf '%s\n' "$config" | jq --arg tag "$tag" --argjson reality "$reality" '
         (.outbounds[] | select(.tag == $tag) | .streamSettings) |=
-            ((. // {}) + {"network": "raw", "security": "reality", "realitySettings": $reality})
+            ({"network": "raw"} + (. // {}) + {"security": "reality", "realitySettings": $reality})
     '
 }
 
@@ -533,7 +550,7 @@ xray_cm_configure_burst_observatory() {
     printf '%s\n' "$config" | jq --arg prefix "$subject_prefix" --arg destination "$destination" \
         --arg interval "$interval" '
         .burstObservatory = {
-            "subjectSelector": [$prefix],
+            "subjectSelector": (((.burstObservatory.subjectSelector // []) + [$prefix]) | unique),
             "pingConfig": {
                 "destination": $destination,
                 "connectivity": "",
@@ -586,6 +603,8 @@ xray_cm_save_config_to_file() {
 # Validate an Xray JSON configuration file with the Xray binary.
 # Arguments:
 #   config_path: string, path to the configuration file
+# Returns:
+#   0 if valid, 1 otherwise
 #######################################
 xray_cm_check_config() {
     local config_path="$1"
@@ -596,8 +615,8 @@ xray_cm_check_config() {
     # geosite.dat is resolved via the asset dir, not the config location
     check_output=$(XRAY_LOCATION_ASSET="$TMP_XRAY_FOLDER" xray run -test -c "$config_path" 2>&1)
     if ! printf '%s\n' "$check_output" | grep -q "Configuration OK."; then
-        log "Xray configuration $config_path is invalid. Aborted." "fatal"
+        log "Xray configuration $config_path is invalid" "error"
         log "$check_output" "error"
-        exit 1
+        return 1
     fi
 }

@@ -19,7 +19,7 @@ export async function executeShellCommand({
   timeout = COMMAND_TIMEOUT,
 }: ExecuteShellCommandParams): Promise<ExecuteShellCommandResponse> {
   try {
-    return withTimeout(
+    return await withTimeout(
       fs.exec(command, args),
       timeout,
       [command, ...args].join(' '),
@@ -27,6 +27,6 @@ export async function executeShellCommand({
   } catch (err) {
     const error = err as Error;
 
-    return { stdout: '', stderr: error?.message, code: 0 };
+    return { stdout: '', stderr: error?.message, code: 1 };
   }
 }

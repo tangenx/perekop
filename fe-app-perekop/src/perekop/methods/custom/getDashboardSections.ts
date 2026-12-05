@@ -54,7 +54,10 @@ export async function getDashboardSections(): Promise<IGetDashboardSectionsRespo
                     ...(section.urltest_fallback_links ?? []),
                   ];
           const outbounds = links.map((link, index) => {
-            const code = `${name}-${index + 1}-out`;
+            const code =
+              section.proxy_config_type === 'subscription'
+                ? (proxyGroup?.outbounds?.[index] ?? `${name}-${index + 1}-out`)
+                : `${name}-${index + 1}-out`;
             return groupOutbound(
               code,
               getProxyUrlName(link) || code,

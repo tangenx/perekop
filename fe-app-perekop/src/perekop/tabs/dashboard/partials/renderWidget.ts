@@ -40,7 +40,7 @@ function renderDefaultState({ title, items }: IRenderWidgetProps) {
     E(
       'b',
       { class: 'pdk_dashboard-page__widgets-section__item__title' },
-      title,
+      [title],
     ),
     ...items.map((item) =>
       E(
@@ -52,12 +52,12 @@ function renderDefaultState({ title, items }: IRenderWidgetProps) {
           E(
             'span',
             { class: 'pdk_dashboard-page__widgets-section__item__row__key' },
-            `${item.key}: `,
+            [`${item.key}: `],
           ),
           E(
             'span',
             { class: 'pdk_dashboard-page__widgets-section__item__row__value' },
-            item.value,
+            [item.value],
           ),
         ],
       ),

@@ -270,51 +270,6 @@ function createSectionContent(section, xrayFeatures = []) {
   };
 
   o = section.option(
-    form.Flag,
-    "domain_resolver_enabled",
-    _("Domain Resolver"),
-    _("Enable built-in DNS resolver for domains handled by this section"),
-  );
-  o.default = "0";
-  o.rmempty = false;
-  o.depends("connection_type", "vpn");
-
-  o = section.option(
-    form.ListValue,
-    "domain_resolver_dns_type",
-    _("DNS Protocol Type"),
-    _("Select the DNS protocol type for the domain resolver"),
-  );
-  o.value("doh", _("DNS over HTTPS (DoH)"));
-  o.value("dot", _("DNS over TLS (DoT)"));
-  o.value("udp", _("UDP (Unprotected DNS)"));
-  o.default = "udp";
-  o.rmempty = false;
-  o.depends("domain_resolver_enabled", "1");
-
-  o = section.option(
-    form.Value,
-    "domain_resolver_dns_server",
-    _("DNS Server"),
-    _("Select or enter DNS server address"),
-  );
-  Object.entries(main.DNS_SERVER_OPTIONS).forEach(([key, label]) => {
-    o.value(key, _(label));
-  });
-  o.default = "8.8.8.8";
-  o.rmempty = false;
-  o.depends("domain_resolver_enabled", "1");
-  o.validate = function (section_id, value) {
-    const validation = main.validateDNS(value);
-
-    if (validation.valid) {
-      return true;
-    }
-
-    return validation.message;
-  };
-
-  o = section.option(
     form.DynamicList,
     "community_lists",
     _("Community Lists"),
@@ -326,6 +281,9 @@ function createSectionContent(section, xrayFeatures = []) {
     o.value(key, _(label));
   });
   o.rmempty = true;
+  o.depends("connection_type", "proxy");
+  o.depends("connection_type", "block");
+  o.depends("connection_type", "exclusion");
   let lastValues = [];
   let isProcessing = false;
 
@@ -403,30 +361,6 @@ function createSectionContent(section, xrayFeatures = []) {
   };
 
   o = section.option(
-    form.DynamicList,
-    "community_lists",
-    _("Community Lists"),
-    _("Select a predefined list for routing") +
-      ' <a href="https://github.com/itdoginfo/allow-domains" target="_blank">github.com/itdoginfo/allow-domains</a>',
-  );
-  o.depends("connection_type", "proxy");
-  o.depends("connection_type", "block");
-  o.depends("connection_type", "exclusion");
-  o.placeholder = "Service list";
-  Object.entries(main.DOMAIN_LIST_OPTIONS).forEach(([key, label]) =>
-    o.value(key, _(label)),
-  );
-  o.rmempty = true;
-  o.onchange = function (ev, section_id, value) {
-    if (isProcessing) return;
-    isProcessing = true;
-    try {
-      lastValues = Array.isArray(value) ? value : [value];
-    } finally {
-      isProcessing = false;
-    }
-  };
-  o = section.option(
     form.ListValue,
     "user_subnet_list_type",
     _("User Subnet List Type"),
@@ -440,6 +374,7 @@ function createSectionContent(section, xrayFeatures = []) {
   o.depends("connection_type", "proxy");
   o.depends("connection_type", "block");
   o.depends("connection_type", "exclusion");
+  o.depends("connection_type", "vpn");
 
   o = section.option(
     form.DynamicList,
@@ -454,6 +389,7 @@ function createSectionContent(section, xrayFeatures = []) {
     user_subnet_list_type: "dynamic",
     connection_type: "exclusion",
   });
+  o.depends({ user_subnet_list_type: "dynamic", connection_type: "vpn" });
   o.rmempty = false;
   o.validate = function (section_id, value) {
     if (!value || value.length === 0) return true;
@@ -571,6 +507,7 @@ function createSectionContent(section, xrayFeatures = []) {
     user_subnet_list_type: "text",
     connection_type: "exclusion",
   });
+  o.depends({ user_subnet_list_type: "text", connection_type: "vpn" });
   o.rows = 10;
   o.rmempty = false;
   o.validate = function (section_id, value) {
@@ -608,6 +545,9 @@ function createSectionContent(section, xrayFeatures = []) {
   );
   o.placeholder = "/path/file.lst";
   o.rmempty = true;
+  o.depends("connection_type", "proxy");
+  o.depends("connection_type", "block");
+  o.depends("connection_type", "exclusion");
   o.validate = function (section_id, value) {
     // Optional
     if (!value || value.length === 0) {
@@ -652,8 +592,11 @@ function createSectionContent(section, xrayFeatures = []) {
     _("Remote Domain Lists"),
     _("Specify remote URLs to download and use domain lists"),
   );
-  o.placeholder = "https://example.com/domains.srs";
+  o.placeholder = "https://example.com/domains.lst";
   o.rmempty = true;
+  o.depends("connection_type", "proxy");
+  o.depends("connection_type", "block");
+  o.depends("connection_type", "exclusion");
   o.validate = function (section_id, value) {
     // Optional
     if (!value || value.length === 0) {
@@ -675,7 +618,7 @@ function createSectionContent(section, xrayFeatures = []) {
     _("Remote Subnet Lists"),
     _("Specify remote URLs to download and use subnet lists"),
   );
-  o.placeholder = "https://example.com/subnets.srs";
+  o.placeholder = "https://example.com/subnets.lst";
   o.rmempty = true;
   o.validate = function (section_id, value) {
     // Optional

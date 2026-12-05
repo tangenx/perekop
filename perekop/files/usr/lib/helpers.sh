@@ -60,10 +60,16 @@ is_min_package_version() {
     local current="$1"
     local required="$2"
 
-    local lowest
-    lowest="$(printf '%s\n' "$current" "$required" | sort -V | head -n1)"
-
-    [ "$lowest" = "$required" ]
+    awk -v current="$current" -v required="$required" '
+        BEGIN {
+            split(current, current_parts, ".")
+            split(required, required_parts, ".")
+            for (i = 1; i <= 3; i++) {
+                if (current_parts[i] + 0 > required_parts[i] + 0) exit 0
+                if (current_parts[i] + 0 < required_parts[i] + 0) exit 1
+            }
+            exit 0
+        }'
 }
 
 # Checks if the given file exists
@@ -116,15 +122,16 @@ comma_string_to_json_array() {
         return
     fi
 
-    local replaced="${input//,/\",\"}"
-
-    echo "[\"$replaced\"]"
+    # Build JSON via jq to preserve quotes/backslashes/control chars safely.
+    printf '%s' "$input" | jq -Rc 'split(",") | map(select(length > 0))'
 }
 
-# Decodes a URL-encoded string
+# Decodes %XX escapes only. '+' and existing backslashes stay literal: proxy
+# links are not form-encoded and userinfo may legally contain a plus.
 url_decode() {
-    local encoded="$1"
-    printf '%b' "$(echo "$encoded" | sed 's/+/ /g; s/%/\\x/g')"
+    local escaped
+    escaped=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')
+    printf '%b' "$escaped"
 }
 
 # Returns the version of the installed Xray ("25.1.30"); empty when absent
@@ -165,7 +172,7 @@ url_get_userinfo() {
     echo "$url" | sed -n -e 's#^[^:/?]*://##' -e '/@/!d' -e 's/@.*//p'
 }
 
-# Extracts the host part from a URL
+# Extracts the host part from a URL (IPv6 literals lose their brackets)
 url_get_host() {
     local url="$1"
 
@@ -173,22 +180,32 @@ url_get_host() {
     url="${url#*@}"
     url="${url%%[/?#]*}"
 
-    echo "${url%%:*}"
+    case "$url" in
+    \[*)
+        url="${url#\[}"
+        echo "${url%%]*}"
+        ;;
+    # Unbracketed IPv6 has no port, keep it whole
+    *:*:*) echo "$url" ;;
+    *) echo "${url%%:*}" ;;
+    esac
 }
 
-# Extracts the port number from a URL
+# Extracts the port number from a URL (supports the [IPv6]:port form)
 url_get_port() {
-     local url="$1"
+    local url="$1"
 
-     url="${url#*://}"
-     url="${url#*@}"
-     url="${url%%[/?#]*}"
+    url="${url#*://}"
+    url="${url#*@}"
+    url="${url%%[/?#]*}"
 
-     case "$url" in
-     *:*) echo "${url#*:}" ;;
-     *) echo "" ;;
-     esac
- }
+    case "$url" in
+    \[*\]:*) echo "${url##*\]:}" ;;
+    \[* | *:*:*) echo "" ;;
+    *:*) echo "${url#*:}" ;;
+    *) echo "" ;;
+    esac
+}
 # Extracts the path from a URL (without query or fragment; returns "/" if empty)
 url_get_path() {
     local url="$1"
@@ -212,6 +229,8 @@ url_get_query_param() {
 url_get_basename() {
     local url="$1"
 
+    url="${url%%#*}"
+    url="${url%%\?*}"
     local filename="${url##*/}"
     local basename="${filename%%.*}"
 
@@ -222,6 +241,8 @@ url_get_basename() {
 url_get_file_extension() {
     local url="$1"
 
+    url="${url%%#*}"
+    url="${url%%\?*}"
     local basename="${url##*/}"
     case "$basename" in
     *.*) echo "${basename##*.}" ;;
@@ -248,7 +269,9 @@ base64_decode() {
 
 # Generates a unique 16-character ID based on the current timestamp and a random number
 gen_id() {
-    printf '%s%s' "$(date +%s)" "$RANDOM" | md5sum | cut -c1-16
+    local random
+    random=$(awk 'BEGIN{srand();print int(rand() * 1000000)}')
+    printf '%s%s%s' "$(date +%s)" "$$" "$random" | md5sum | cut -c1-16
 }
 
 # Adds a missing UCI option with the given value if it does not exist
@@ -283,6 +306,33 @@ migration_rename_config_key() {
     fi
 }
 
+# Redacts secrets from URLs before logging (userinfo, query, fragment; keeps
+# scheme/host/port and marks a non-root path as present).
+redact_url() {
+    local url="$1"
+    local scheme hostport path suffix
+
+    scheme="${url%%://*}"
+    [ "$scheme" = "$url" ] && scheme=""
+
+    hostport="${url#*://}"
+    hostport="${hostport%%/*}"
+    hostport="${hostport%%\?*}"
+    hostport="${hostport%%#*}"
+    hostport="${hostport##*@}"
+
+    case "$url" in
+    *://*/*) suffix="/[redacted]" ;;
+    *) suffix="" ;;
+    esac
+
+    if [ -n "$scheme" ]; then
+        printf '%s://%s%s' "$scheme" "$hostport" "$suffix"
+    else
+        printf '%s%s' "$hostport" "$suffix"
+    fi
+}
+
 # Download URL to file
 # The proxy address is a SOCKS5 endpoint of the service inbound, the HTTP
 # proxy protocol is not spoken there
@@ -293,7 +343,8 @@ download_to_file() {
     local retries="${4:-3}"
     local wait="${5:-2}"
 
-    local attempt
+    local attempt safe_url
+    safe_url="$(redact_url "$url")"
     for attempt in $(seq 1 "$retries"); do
         if [ -n "$socks_proxy_address" ]; then
             curl -fsSL --socks5-hostname "$socks_proxy_address" -o "$filepath" "$url" && return 0
@@ -301,7 +352,7 @@ download_to_file() {
             curl -fsSL -o "$filepath" "$url" && return 0
         fi
 
-        log "Attempt $attempt/$retries to download $url failed" "warn"
+        log "Attempt $attempt/$retries to download $safe_url failed" "warn"
         sleep "$wait"
     done
 
@@ -332,6 +383,7 @@ convert_crlf_to_lf() {
 parse_domain_or_subnet_string_to_commas_string() {
     local string="$1"
     local type="$2"
+    local tmpfile result
 
     tmpfile=$(mktemp)
     printf "%s\n" "$string" | sed 's/\/\/.*//' | tr ', ' '\n' | grep -v '^$' > "$tmpfile"

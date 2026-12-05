@@ -43,7 +43,7 @@ function renderCheckSummary(items: IRenderCheckSectionProps['items']) {
       {
         class: `pdk_diagnostic_alert__summary__item pdk_diagnostic_alert__summary__item--${item.state}`,
       },
-      [getIcon(), E('b', {}, item.key), E('div', {}, item.value)],
+      [getIcon(), E('b', {}, [item.key]), E('div', {}, [item.value])],
     );
   });
 
@@ -60,11 +60,11 @@ function renderLoadingState(props: IRenderCheckSectionProps) {
     [
       iconWrap,
       E('div', { class: 'pdk_diagnostic_alert__content' }, [
-        E('b', { class: 'pdk_diagnostic_alert__title' }, props.title),
+        E('b', { class: 'pdk_diagnostic_alert__title' }, [props.title]),
         E(
           'div',
           { class: 'pdk_diagnostic_alert__description' },
-          props.description,
+          [props.description],
         ),
       ]),
       E('div', {}, ''),
@@ -83,11 +83,11 @@ function renderWarningState(props: IRenderCheckSectionProps) {
     [
       iconWrap,
       E('div', { class: 'pdk_diagnostic_alert__content' }, [
-        E('b', { class: 'pdk_diagnostic_alert__title' }, props.title),
+        E('b', { class: 'pdk_diagnostic_alert__title' }, [props.title]),
         E(
           'div',
           { class: 'pdk_diagnostic_alert__description' },
-          props.description,
+          [props.description],
         ),
       ]),
       E('div', {}, ''),
@@ -106,11 +106,11 @@ function renderErrorState(props: IRenderCheckSectionProps) {
     [
       iconWrap,
       E('div', { class: 'pdk_diagnostic_alert__content' }, [
-        E('b', { class: 'pdk_diagnostic_alert__title' }, props.title),
+        E('b', { class: 'pdk_diagnostic_alert__title' }, [props.title]),
         E(
           'div',
           { class: 'pdk_diagnostic_alert__description' },
-          props.description,
+          [props.description],
         ),
       ]),
       E('div', {}, ''),
@@ -129,11 +129,11 @@ function renderSuccessState(props: IRenderCheckSectionProps) {
     [
       iconWrap,
       E('div', { class: 'pdk_diagnostic_alert__content' }, [
-        E('b', { class: 'pdk_diagnostic_alert__title' }, props.title),
+        E('b', { class: 'pdk_diagnostic_alert__title' }, [props.title]),
         E(
           'div',
           { class: 'pdk_diagnostic_alert__description' },
-          props.description,
+          [props.description],
         ),
       ]),
       E('div', {}, ''),
@@ -152,11 +152,11 @@ function renderSkippedState(props: IRenderCheckSectionProps) {
     [
       iconWrap,
       E('div', { class: 'pdk_diagnostic_alert__content' }, [
-        E('b', { class: 'pdk_diagnostic_alert__title' }, props.title),
+        E('b', { class: 'pdk_diagnostic_alert__title' }, [props.title]),
         E(
           'div',
           { class: 'pdk_diagnostic_alert__description' },
-          props.description,
+          [props.description],
         ),
       ]),
       E('div', {}, ''),
