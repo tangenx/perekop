@@ -162,6 +162,7 @@ start_main() {
         log "Xray config initialization failed and no usable config is available; service start aborted" "fatal"
         return 1
     fi
+    zapret_exclude_proxy_ips
     add_cron_job
     /etc/init.d/xray start
     xray_apply_balancer_overrides
@@ -780,10 +781,12 @@ xray_reload_if_lists_changed() {
         if pgrep -f "xray run" > /dev/null 2>&1; then
             echolog "♻️ Lists changed, regenerating the xray config and restarting the core"
             PEREKOP_SKIP_XRAY_RESTART=1 xray_init_config
+            zapret_exclude_proxy_ips
             /etc/init.d/xray restart
         else
             echolog "♻️ Lists changed, xray is not running: regenerating the xray config and starting the core"
             PEREKOP_SKIP_XRAY_RESTART=1 xray_init_config
+            zapret_exclude_proxy_ips
             /etc/init.d/xray start
         fi
         xray_apply_balancer_overrides
@@ -1317,6 +1320,46 @@ get_service_listen_address() {
 
     echo "$service_listen_address"
 }
+# When zapret is active on the router, its postnat/prenat rules queue TCP:443
+# traffic to nfqws, which can mangle VLESS+REALITY handshakes. Adding the
+# resolved proxy server IPs to zapret's nozapret set cleanly exempts them in
+# both directions without modifying zapret's own config files.
+zapret_exclude_proxy_ips() {
+    nft list set inet zapret nozapret >/dev/null 2>&1 || return 0
+
+    local xray_config_path bootstrap_dns_server
+    config_get xray_config_path "settings" "config_path" "/etc/xray/config.json"
+    config_get bootstrap_dns_server "settings" "bootstrap_dns_server" "77.88.8.8"
+    [ -f "$xray_config_path" ] || return 0
+
+    local addrs addr ip ips=""
+    addrs=$(jq -r '
+        .outbounds[]? | (
+            (.settings.vnext[]?.address // empty),
+            (.settings.servers[]?.address // empty),
+            (.settings.address // empty)
+        ) | select(type == "string" and length > 0)
+    ' "$xray_config_path" 2>/dev/null | sort -u)
+
+    for addr in $addrs; do
+        if is_ipv4 "$addr"; then
+            ips="${ips:+$ips,}$addr"
+        else
+            for ip in $(dig +short +time=2 +tries=1 "@$bootstrap_dns_server" "$addr" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$'); do
+                ips="${ips:+$ips,}$ip"
+            done
+        fi
+    done
+
+    if [ -n "$ips" ]; then
+        if nft add element inet zapret nozapret "{ $ips }" 2>/dev/null; then
+            log "Added proxy server IPs to zapret nozapret set: $ips" "info"
+        else
+            log "Failed to add proxy server IPs to zapret nozapret set" "warn"
+        fi
+    fi
+}
+
 nft_list_all_traffic_from_ip() {
     local ip="$1"
 
