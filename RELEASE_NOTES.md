@@ -1,28 +1,5 @@
-## Perekop v1.2.0
+## Perekop v1.2.1
 
-### Исправления памяти и стабильности Xray
+### Исправления
 
-- Заданы таймауты и размеры буферов в `policy.levels` конфига Xray (`connIdle: 60`, `bufferSize: 16` KB для общего трафика и `connIdle: 5`, `bufferSize: 4` KB для `dns-in` с `userLevel: 1`): устранено накопление тысяч висящих UDP DNS-горутин, потребление ОЗУ снизилось со ~125–133 МБ до ~30–35 МБ RSS
-- Доменные имена прокси-серверов и домены из `exclusion`-секций теперь автоматически резолвятся через реальный DNS до `fakedns`, поэтому прокси-серверы не получают FakeIP, даже если их родительский домен добавлен в `user_domains` или `community_lists`
-- Убрана зависимость от regex-функций `jq` (`test()`), отсутствующих в сборке `jq` на OpenWrt без Oniguruma (`fully_routed_ips` и сбор хостов прокси-серверов)
-- Исправлен `awk`-патч `GOGC` в `/etc/init.d/xray` при обновлении со старого патча `GOMEMLIMIT`
-- `xray_watchdog` корректно парсит JSON-вывод `xray api statssys` и восстанавливает закреплённые серверы после перезапуска ядра
-
-### Исправления прокси, подписок и конфигурации
-
-- Исправлена генерация Hysteria2 outbound: `xray_cm_set_tls_for_outbound` и `xray_cm_set_reality_for_outbound` больше не перезаписывают `streamSettings.network` на `raw`
-- Исправлена нормализация DoH-адресов (`https+local://` + `/dns-query` при отсутствии пути, без дублирования `https://`)
-- `burstObservatory` теперь объединяет `subjectSelector` нескольких секций `urltest`/`subscription` вместо перезаписи
-- Неподдерживаемые/пропущенные ссылки (например, `hysteria2://` на Xray `< 26.1.13`) больше не отображаются в Dashboard, не ломают индексы серверов и тест задержки, а в лог пишутся как `warn`
-- Исправлена работа с пробелами в `#fragment` ссылок подписок и списков (`selector`/`urltest`)
-- `test_group_delay` теперь автоматически закрепляет самый быстрый сервер и для `subscription`-секций
-- Исправлено восстановление выбора сервера после рестарта (`xray_apply_balancer_overrides`) и проверка наличия подписки (`subscription_links_present`)
-- Исправлен парсинг многоэлементных UCI-списков (`routing_excluded_ips`, `fully_routed_ips`), удалённых списков (`remote_*`) с произвольными расширениями и query-параметрами, а также BusyBox-совместимый расчёт `lists_state_hash`
-- Исправлены ошибки cron: `add_cron_job` вызывается один раз на все секции, поправлен 5-польный cron для `3d` и интервалы `60–120` минут для watchdog
-- `start()` больше не перенастраивает `dnsmasq`, если `start_main` завершился с ошибкой; исправлен `check_proxy` (суффикс `.json` и выбор outbound для балансеров) и маскирование `subscription_url` в `show_config`
-
-### Установщик, LuCI и безопасность
-
-- `install.sh` больше не использует и не удаляет рабочую директорию `/tmp/perekop` запущенного сервиса (используется `mktemp -d /tmp/perekop-install.XXXXXX`), проверяет SHA256-контрольные суммы релизов и выставляет корректные права `755` на `/usr/bin/xray`
-- В LuCI (`section.js`) открыты настройки подсетей для `vpn`-секций, скрыты доменные списки для `vpn`, обновлены плейсхолдеры (`.lst` вместо `.srs`)
-- Добавлены проверки SHA256SUMS в GitHub Actions релизе, fallback на last-known-good конфиг Xray и кэш подписок, а также команды диагностики и очистки (`doctor`, `cleanup`)
+- Исправлены скачки Uptime и Memory в Dashboard (а также выбор PID в `xray_watchdog`): `pidof xray | awk '{print $1}'` заменён на `pgrep -f "xray run" | head -n 1`, чтобы метрики всегда читались у демона `xray run`, а не у короткоживущих CLI-вызовов `xray api statsquery` (которые опрашиваются каждые 1.5 сек). Добавлены проверки непустых `VmRSS` и `jiffies` при чтении `/proc/$pid`

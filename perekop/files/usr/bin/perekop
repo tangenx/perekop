@@ -3305,7 +3305,8 @@ xray_watchdog() {
     fi
 
     local pid
-    pid="$(pidof xray | awk '{print $1}')"
+    # Match only the xray daemon ("xray run"), never short-lived "xray api ..." CLI calls
+    pid="$(pgrep -f "xray run" 2>/dev/null | head -n 1)"
     if [ -n "$pid" ]; then
         rss_kb=$(awk '/^VmRSS/ {print $2}' /proc/"$pid"/status 2>/dev/null)
     fi
@@ -3556,16 +3557,22 @@ xray_api_set_group_proxy() {
 xray_api_get_runtime_info() {
     local pid memory=0 uptime=0 connections=0
 
-    pid="$(pidof xray | awk '{print $1}')"
+    # Match only the xray daemon ("xray run"), never short-lived "xray api ..."
+    # calls (e.g. statsquery polled every 1.5s by the dashboard): pidof xray
+    # returns the newest PID first and races with those CLI invocations
+    pid="$(pgrep -f "xray run" 2>/dev/null | head -n 1)"
     if [ -n "$pid" ]; then
-        memory=$(awk '/^VmRSS/ {print $2}' /proc/"$pid"/status 2>/dev/null)
-        memory=$((memory * 1024))
-        local uptime_now jiffies clk
-        uptime_now=$(cut -d. -f1 /proc/uptime)
+        local rss_kb uptime_now jiffies clk
+        rss_kb=$(awk '/^VmRSS/ {print $2}' /proc/"$pid"/status 2>/dev/null)
+        [ -n "$rss_kb" ] && memory=$((rss_kb * 1024))
+        uptime_now=$(cut -d. -f1 /proc/uptime 2>/dev/null)
         jiffies=$(awk '{print $22}' /proc/"$pid"/stat 2> /dev/null)
         # OpenWrt ships no getconf; all its kernels use CLK_TCK=100
         clk=100
-        uptime=$((uptime_now - jiffies / clk))
+        if [ -n "$uptime_now" ] && [ -n "$jiffies" ]; then
+            uptime=$((uptime_now - jiffies / clk))
+            [ "$uptime" -lt 0 ] && uptime=0
+        fi
         connections=$(netstat -tn 2> /dev/null | awk '$6 == "ESTABLISHED"' | grep -c ":1602 ")
     fi
 
